@@ -75,6 +75,10 @@ const arm_padded: u8 = 0;
 const arm_rows: u8 = 1;
 
 pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
+    // A looped pack's decode must run the extra core pass with its own state and LoRA; the grouped row/padded kernels
+    // run the base pass only, so slots serialize (each through the loop-aware single-row forward) until a grouped
+    // looped kernel exists.
+    if (xfm.arch_state.qwen4.loop != null) return null;
     if (!(qwen4_forward.supportsBatchedGdnDecode(xfm) and qwen4_forward.batchedGdnReady(xfm, ctxs))) return null;
     // A per-row tick moves each slot's `moe_seq_offset` itself; the padded batch leaves it to the scheduler.
     const rows = qwen4_forward.supportsBatchedQwen4Rows(xfm);
@@ -122,7 +126,7 @@ pub fn tickClass(slot: *const Slot) sched.TickClass {
 /// of the slot's buffer only where it holds no more). A failure commits the entry history-less, which a QSA arch treats as a miss.
 pub fn handoffHistory(slot: *Slot, cps: []trunk_mod.SSMCheckpoint) void {
     if (qsa_state.checkpointHasQsaPooled(&cps[cps.len - 1])) return;
-    const ents = slot.ssm_entries orelse return;
+    const ents = slot.ssm_entries_all orelse slot.ssm_entries orelse return;
     const xf = arch_handle.trunk(slot.model.handle orelse return);
     qsa_state.commitQsaHistoryToLatest(cps, ents, xf.s) catch |err| {
         log.warn("[hot-cache] QSA history handoff failed: {s} — committing without it\n", .{@errorName(err)});

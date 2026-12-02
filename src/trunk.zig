@@ -947,6 +947,12 @@ pub const Trunk = struct {
     /// forward so `gatedDeltaNet`/`conv1dWithCache` (which don't take the ctx)
     /// can capture per-position state. Set+reset only inside `forwardMoeWith`.
     spec_capture_ssm: bool = false,
+    /// Recurrent-depth: the pass the current forward visit runs (0 = base), and whether it is a coda layer under the
+    /// adapter's coda LoRA window. Set by the qwen4 looped forward, read by `loopLoraOwn`.
+    loop_pass: u32 = 0,
+    loop_coda: bool = false,
+    /// The layer the current forward visit runs (the loop's LoRA keys need it inside MoE helpers that do not take one).
+    loop_layer: u32 = 0,
     /// Test seam only (no env): `false` runs the old per-tick merge/split path so the
     /// transition tests can compare bytes. The persistent group is an exact change.
     persistent_group_state_override: ?bool = null,
@@ -1629,6 +1635,27 @@ pub const Trunk = struct {
     pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
         if (linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
         return lin.apply(self.linearCtx(), x);
+    }
+
+    /// The loop adapter's LoRA for projection `subkey` at `layer` on the current visit: `y + (x @ A^T) @ B^T`, with
+    /// `y` freed when a delta applies. The same handle comes back when the pack is not looped, the visit is the base
+    /// pass, or the sidecar carries no LoRA there.
+    pub fn loopLoraOwn(self: *Trunk, layer: u32, subkey: []const u8, x: mlx.mlx_array, y: mlx.mlx_array) !mlx.mlx_array {
+        const lp = self.arch_state.qwen4.loop orelse return y;
+        var buf: [192]u8 = undefined;
+        const key = if (self.loop_coda)
+            std.fmt.bufPrint(&buf, "coda.layers.{d}.{s}", .{ layer, subkey }) catch return y
+        else if (self.loop_pass > 0)
+            std.fmt.bufPrint(&buf, "pass.{d}.layers.{d}.{s}", .{ self.loop_pass, layer, subkey }) catch return y
+        else
+            return y;
+        const d = (try lp.loraDelta(self.s, key, x)) orelse return y;
+        defer _ = mlx.mlx_array_free(d);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_add(&out, y, d, self.s));
+        _ = mlx.mlx_array_free(y);
+        return out;
     }
 
     /// Final logits projection. For dense bf16 the lm_head weight is [vocab, hidden]
@@ -3315,8 +3342,10 @@ pub const Trunk = struct {
 
 
     fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-        if (try arch_moe.routerLogits(self, router_x, mw)) |logits| return logits;
-        return mw.router.apply(self.linearCtx(), router_x);
+        if (try arch_moe.routerLogits(self, router_x, mw)) |logits|
+            return self.loopLoraOwn(self.loop_layer, "mlp.gate.lora_proj", router_x, logits);
+        const logits = try mw.router.apply(self.linearCtx(), router_x);
+        return self.loopLoraOwn(self.loop_layer, "mlp.gate.lora_proj", router_x, logits);
     }
 
     /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
@@ -3333,13 +3362,16 @@ pub const Trunk = struct {
         };
         const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);
         if (proj == .verify_rows and mw.shared_gate_up_stack != null and stacked == null) return null;
-        const gate = if (stacked) |pair| pair[0] else (try self.moeSharedProject(proj, x, &mw.shared_gate, widths)) orelse return null;
+        const gate0 = if (stacked) |pair| pair[0] else (try self.moeSharedProject(proj, x, &mw.shared_gate, widths)) orelse return null;
+        const gate = try self.loopLoraOwn(self.loop_layer, "mlp.shared_expert.gate_proj", x, gate0);
         defer _ = mlx.mlx_array_free(gate);
-        const up = if (stacked) |pair| pair[1] else (try self.moeSharedProject(proj, x, &mw.shared_up, widths)) orelse return null;
+        const up0 = if (stacked) |pair| pair[1] else (try self.moeSharedProject(proj, x, &mw.shared_up, widths)) orelse return null;
+        const up = try self.loopLoraOwn(self.loop_layer, "mlp.shared_expert.up_proj", x, up0);
         defer _ = mlx.mlx_array_free(up);
         const act = try self.computeGeglu(gate, up);
         defer _ = mlx.mlx_array_free(act);
-        return self.moeSharedProject(proj, act, &mw.shared_down, widths);
+        const down = (try self.moeSharedProject(proj, act, &mw.shared_down, widths)) orelse return null;
+        return try self.loopLoraOwn(self.loop_layer, "mlp.shared_expert.down_proj", act, down);
     }
 
     fn moeSharedProject(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_array, lin: *const Linear, widths: []const c_int) !?mlx.mlx_array {

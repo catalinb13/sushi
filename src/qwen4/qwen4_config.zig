@@ -109,7 +109,45 @@ pub fn parseDir(config: *ModelConfig, allocator: std.mem.Allocator, model_dir: [
         const dir = std.mem.span(raw);
         if (dir.len > 0) config.ngram_bf16_dir = try allocator.dupe(u8, dir);
     }
+    config.loop_entries = loopEntriesIn(model_dir, allocator);
 }
+
+/// The extra state/KV layers a looped pack needs: the sidecar's `core_end - core_start` when it declares at least two
+/// passes, else 0. Read here so the memory bills size the per-slot state and KV cache for the loop before load.
+fn loopEntriesIn(model_dir: []const u8, allocator: std.mem.Allocator) u32 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var buf: [1200]u8 = undefined;
+    const subdirs = [_][]const u8{ "mlx/default_t2", "" };
+    for (subdirs) |sub| {
+        const path = if (sub.len == 0)
+            std.fmt.bufPrint(&buf, "{s}/loop_adapter_mlx.json", .{std.mem.trimEnd(u8, model_dir, "/")}) catch continue
+        else
+            std.fmt.bufPrint(&buf, "{s}/{s}/loop_adapter_mlx.json", .{ std.mem.trimEnd(u8, model_dir, "/"), sub }) catch continue;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch continue;
+        defer allocator.free(bytes);
+        const doc = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
+        defer doc.deinit();
+        if (doc.value != .object) continue;
+        const o = doc.value.object;
+        const passes: u32 = switch (o.get("num_passes") orelse continue) {
+            .integer => |v| std.math.cast(u32, v) orelse continue,
+            else => continue,
+        };
+        if (passes < 2) continue;
+        const lo: u32 = switch (o.get("core_start") orelse continue) {
+            .integer => |v| std.math.cast(u32, v) orelse continue,
+            else => continue,
+        };
+        const hi: u32 = switch (o.get("core_end") orelse continue) {
+            .integer => |v| std.math.cast(u32, v) orelse continue,
+            else => continue,
+        };
+        if (hi > lo and hi <= config_max_layers) return hi - lo;
+    }
+    return 0;
+}
+
+const config_max_layers: u32 = 4096;
 
 /// Qwen's own recommendation for the family; never guess numbers another one didn't document.
 pub fn samplingDefaults(config: *ModelConfig) void {

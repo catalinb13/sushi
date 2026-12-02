@@ -2740,10 +2740,10 @@ pub fn gatedDeltaNetProjected(
         b_proj = values.b;
     } else {
         const proj = try gdnProjGpu(self, x, la);
-        qkv = proj.qkv;
-        z_proj = proj.z;
-        a_proj = try self.qmatmul(x, &la.a);
-        b_proj = try self.qmatmul(x, &la.b);
+        qkv = try self.loopLoraOwn(@intCast(layer_idx), "linear_attn.in_proj_qkv", x, proj.qkv);
+        z_proj = try self.loopLoraOwn(@intCast(layer_idx), "linear_attn.in_proj_z", x, proj.z);
+        a_proj = try self.loopLoraOwn(@intCast(layer_idx), "linear_attn.in_proj_a", x, try self.qmatmul(x, &la.a));
+        b_proj = try self.loopLoraOwn(@intCast(layer_idx), "linear_attn.in_proj_b", x, try self.qmatmul(x, &la.b));
     }
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
     // requires a non-empty weight) are cached on the Trunk — they
@@ -2811,7 +2811,7 @@ pub fn gatedDeltaNetProjected(
                     gdn_verify_fold_engaged = true;
                     log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
                 }
-                return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
+                return if (skip_output) standinRef(f.gated) else self.loopLoraOwn(@intCast(layer_idx), "linear_attn.out_proj", f.gated, try self.qmatmul(f.gated, &la.out));
             }
         }
         var r = (try gdn_decode.step(geo, seq_len, inputs, false, self.s)) orelse break :recur;
@@ -2850,7 +2850,7 @@ pub fn gatedDeltaNetProjected(
             once.* = true;
             log.info("[gdn] {s} recur engaged: S={d} Hk={d} Hv={d}\n", .{ if (seq_len == 1) "decode" else "verify", seq_len, num_k_heads, num_v_heads });
         }
-        return if (skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
+        return if (skip_output) standinRef(flat) else self.loopLoraOwn(@intCast(layer_idx), "linear_attn.out_proj", flat, try self.qmatmul(flat, &la.out));
     }
 
     var q_scaled = mlx.mlx_array_new();
@@ -3164,7 +3164,7 @@ pub fn gatedDeltaNetProjected(
         if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
         if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, batch, seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
-            return if (skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
+            return if (skip_output) standinRef(flat) else self.loopLoraOwn(@intCast(layer_idx), "linear_attn.out_proj", flat, try self.qmatmul(flat, &la.out));
         }
     }
 
@@ -3195,7 +3195,7 @@ pub fn gatedDeltaNetProjected(
     defer _ = mlx.mlx_array_free(out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
 
-    return if (skip_output) standinRef(out_flat) else self.qmatmul(out_flat, &la.out);
+    return if (skip_output) standinRef(out_flat) else self.loopLoraOwn(@intCast(layer_idx), "linear_attn.out_proj", out_flat, try self.qmatmul(out_flat, &la.out));
 }
 
 /// Prepends cached conv state, applies depthwise conv1d, updates cache.

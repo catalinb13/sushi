@@ -1384,6 +1384,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     errdefer {
         self.ctx.capture_ssm_seq = false;
         if (self.ctx.ssm_entries) |entries| for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
+        if (self.ctx.loop_entries) |entries| for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
     }
     // DIAGNOSTIC (SUSHI_MTP_TRACE_SYNC=1): drain the GPU before the
     // verify build so the `sync` lap shows the pending lazy work (draft
@@ -1997,6 +1998,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         try self.ctx.cache.truncate(moe_seq_offset_snap + accepted_len, s);
         self.ctx.cache.step = kv_step_snap;
         try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+        // A looped pack's extra core-pass state verified the same rejected rows: rewind it too, or its QSA history
+        // sits past the accepted position and the next append refuses (QsaHistoryGap).
+        if (self.ctx.loop_entries) |le| try self.rollbackSsmFromCapture(le, accepted, st.verify_len, s);
         self.ctx.moe_seq_offset.* = moe_seq_offset_snap + accepted_len;
 
         const vh_shape = mlx.getShape(verify_hidden_all);
@@ -2294,6 +2298,7 @@ pub const MtpRoundState = struct {
         if (self.verify_hidden_all.ctx != null) _ = mlx.mlx_array_free(self.verify_hidden_all);
         if (self.verify_ctx) |ctx| {
             if (ctx.ssm_entries) |entries| for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
+            if (ctx.loop_entries) |entries| for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
         }
         if (self.verify_rollback) |*saved| {
             saved.restore();

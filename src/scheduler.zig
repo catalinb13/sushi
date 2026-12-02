@@ -310,6 +310,11 @@ pub const Slot = struct {
     cache: KVCache,
     moe_seq_offset: usize,
     ssm_entries: ?[]SSMCacheEntry,
+    /// The loop adapter's extra core-pass state entries (`ModelConfig.loop_entries`), allocated beside
+    /// `ssm_entries` and snapshotted with it.
+    loop_entries: ?[]SSMCacheEntry = null,
+    /// `ssm_entries ++ loop_entries` as one allocation: checkpoints and restores cover both passes in one slice.
+    ssm_entries_all: ?[]SSMCacheEntry = null,
     /// The arch's per-request state beside the KV cache, which `ctx.arch_ctx` points at; null where the arch keeps none.
     request: ?sched.NativeRequest = null,
     /// What the scheduler asks of the arch on every tick, resolved once at admission.
@@ -528,7 +533,7 @@ pub const Slot = struct {
         errdefer allocator.destroy(slot);
 
         // Per-slot KVCache, honoring the process-level kv-quant setting.
-        var cache = try KVCache.initWithConfig(allocator, config.num_hidden_layers, kv_quant_config);
+        var cache = try KVCache.initWithConfig(allocator, config.num_hidden_layers + config.loop_entries, kv_quant_config);
         errdefer cache.deinit();
         if (config.swaRingTokens() > 0) cache.setSwaRing(config.sliding_window);
 
@@ -540,8 +545,12 @@ pub const Slot = struct {
         // slice makes the hot prefix cache treat the model as hybrid and
         // cold-prefill every request.
         var ssm_entries: ?[]SSMCacheEntry = null;
+        var loop_entries: ?[]SSMCacheEntry = null;
+        var ssm_entries_all: ?[]SSMCacheEntry = null;
         if (config.needsSsmEntries()) {
-            const entries = try allocator.alloc(SSMCacheEntry, config.num_hidden_layers);
+            // One block: the base layers then a looped pack's extra core-pass entries, so a checkpoint covers both.
+            const total = @as(usize, config.num_hidden_layers) + config.loop_entries;
+            const entries = try allocator.alloc(SSMCacheEntry, total);
             for (entries) |*e| {
                 e.* = .{
                     .conv_state = mlx.mlx_array_new(),
@@ -549,9 +558,11 @@ pub const Slot = struct {
                     .initialized = false,
                 };
             }
-            ssm_entries = entries;
+            ssm_entries_all = entries;
+            ssm_entries = entries[0..config.num_hidden_layers];
+            if (config.loop_entries > 0) loop_entries = entries[config.num_hidden_layers..];
         }
-        errdefer if (ssm_entries) |entries| {
+        errdefer if (ssm_entries_all) |entries| {
             for (entries) |*e| {
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
@@ -586,6 +597,8 @@ pub const Slot = struct {
             .cache = cache,
             .moe_seq_offset = 0,
             .ssm_entries = ssm_entries,
+            .loop_entries = loop_entries,
+            .ssm_entries_all = ssm_entries_all,
             .request = slot_request,
             .facts = sched.facts(config),
             .vision_embeddings = params.vision_embeddings,
@@ -653,6 +666,8 @@ pub const Slot = struct {
             .cache = &slot.cache,
             .moe_seq_offset = &slot.moe_seq_offset,
             .ssm_entries = slot.ssm_entries,
+            .loop_entries = slot.loop_entries,
+            .ssm_entries_all = slot.ssm_entries_all,
             .ssm_member_gen = trunk.nextSsmMemberGen(),
             .arch_ctx = arch_state.ctxForSlot(if (slot.request) |*request| request else null),
             .vision_embeddings = slot.vision_embeddings,
@@ -677,8 +692,8 @@ pub const Slot = struct {
         self.ring_cps.deinit();
         self.cache.deinit();
         if (self.request) |*request| request.deinit();
-        if (self.ssm_entries) |entries| {
-            if (self.model.handle) |h| arch_state.dropGroup(arch_handle.trunk(h), entries);
+        if (self.ssm_entries_all) |entries| {
+            if (self.model.handle) |h| arch_state.dropGroup(arch_handle.trunk(h), self.ssm_entries orelse entries);
             for (entries) |*e| {
                 trunk.ssmFreeSpecCapture(e);
                 _ = mlx.mlx_array_free(e.conv_state);
@@ -1042,6 +1057,7 @@ pub const Slot = struct {
         self.ctx.cache = &self.cache;
         self.ctx.moe_seq_offset = &self.moe_seq_offset;
         self.ctx.ssm_entries = self.ssm_entries;
+        self.ctx.ssm_entries_all = self.ssm_entries_all;
         self.ctx.vision_embeddings = self.vision_embeddings;
         self.ctx.capture_hidden = null;
         arch_state.setMrope(&self.ctx.arch_ctx, self.mrope_pos, self.mrope_total, self.mrope_delta);
@@ -3032,7 +3048,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
                         }
                         if (err == error.QsaHistoryGap and !qsa_gap_retried) {
                             if (slot.model.prefix_cache) |*hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
-                            if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
+                            if (slot.ssm_entries_all) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
                             if (slot.model.handle) |h| {
                                 const xf = arch_handle.trunk(h);
                                 slot.cache.truncate(0, xf.s) catch |e| log.warn("[hot-cache] dropping the restored rows failed: {s}\n", .{mlx.settledErrorName(e)});
@@ -3344,7 +3360,7 @@ pub fn slotStateBytes(s: *const Slot) u64 {
     if (s.legacy_gen) |*gen| {
         if (gen.dflash_ctx) |*ctx| bytes += ctx.cache.residentBytes();
     }
-    if (s.ssm_entries) |ents| for (ents) |*e| {
+    if (s.ssm_entries_all) |ents| for (ents) |*e| {
         bytes += trunk.ssmEntryBytes(e);
     };
     return bytes + s.ring_cps.bytes() + sched.modelStateBytes(s);
@@ -3750,7 +3766,7 @@ fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize, cps: []trunk
         media,
         slot.restored_disk,
         cps,
-        slot.ssm_entries orelse &.{},
+        slot.ssm_entries_all orelse &.{},
         if (hc.ram_enabled) WRITE_THROUGH_FLUSH_BOUND_BYTES else std.math.maxInt(u64),
         s,
     );
@@ -4149,7 +4165,7 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
             const dfl_restore: ?prefix_cache_mod.DflashTarget = if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null;
             const lookup_sw = io_util.Stopwatch.init(sch.io);
             const target = sched.restoreTarget(slot, xfm_ptr);
-            const rec: prefix_cache_mod.Recurrent = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none;
+            const rec: prefix_cache_mod.Recurrent = if (target) |t| t.rec else if (slot.ssm_entries_all) |e| .{ .ssm = e } else .none;
             const lookup = (hc.lookupImpl(
                 &slot.cache,
                 &slot.moe_seq_offset,

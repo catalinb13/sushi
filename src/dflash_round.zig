@@ -210,6 +210,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
     };
+    defer if (self.ctx.loop_entries) |entries| {
+        for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
+    };
     const verified = xfm.forwardWith(&self.ctx, verify_input);
     self.ctx.capture_ssm_seq = false;
     var verify_logits = try verified;
@@ -360,6 +363,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         if (self.ctx.ssm_entries) |entries| {
             const gdn_captured = entries.len > 0 and trunk.ssmHasSpecCapture(&entries[0]);
             if (!gdn_captured) return error.SpecRollbackUnavailable;
+            try self.rollbackSsmFromCapture(entries, accepted, 1 + m, s);
+        }
+        if (self.ctx.loop_entries) |entries| {
+            if (entries.len > 0 and !trunk.ssmHasSpecCapture(&entries[0])) return error.SpecRollbackUnavailable;
             try self.rollbackSsmFromCapture(entries, accepted, 1 + m, s);
         }
         self.ctx.moe_seq_offset.* = anchor_pos + n_commit;

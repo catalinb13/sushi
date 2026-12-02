@@ -170,7 +170,7 @@ pub fn gatheredMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64
 
 /// Per-token bytes of the MTP head's own KV at the scheme it was LOADED with, billed once per request when MTP is on.
 pub fn headKvPerToken(config: *const model_mod.ModelConfig) ?u64 {
-    const n = config.attnCacheLayerCount();
+    const n = config.attnCacheLayersBilled();
     if (n == 0) return 0;
     return bills.kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, headKvBits(config).?);
 }
@@ -182,13 +182,13 @@ pub fn headKvBits(config: *const model_mod.ModelConfig) ?u64 {
 }
 
 pub fn headQsaRing(config: *const model_mod.ModelConfig) ?u64 {
-    const n = config.attnCacheLayerCount();
+    const n = config.attnCacheLayersBilled();
     if (n == 0) return 0;
     return config.qsaRingBytes() / n;
 }
 
 pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
-    const n = config.attnCacheLayerCount();
+    const n = config.attnCacheLayersBilled();
     if (n == 0) return 0;
     return bills.statePerTokenBilled(config) / n;
 }

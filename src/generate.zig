@@ -422,7 +422,7 @@ pub const SpecWindow = struct { snapshot: trunk.KVCacheSnapshot, base_pos: usize
 fn capturePrefillCheckpoint(allocator: std.mem.Allocator, xfm: *Trunk, ctx: *const ForwardCtx, arch_request: ?arch_state.RequestRef, pos: usize, to_ssd: bool) !SSMCheckpoint {
     if (try prefix_arch.captureCheckpoint(allocator, xfm, ctx, pos, to_ssd)) |cp| return cp;
     if (arch_request) |request| return prefix_arch.captureRequest(allocator, request, pos, xfm.s);
-    return captureSsmCheckpoint(allocator, ctx.ssm_entries.?, pos, xfm.s);
+    return captureSsmCheckpoint(allocator, ctx.ssm_entries_all orelse ctx.ssm_entries.?, pos, xfm.s);
 }
 
 /// Reserve this request's cache capacity, bound its growth at the request's last row (`max_tokens` is the clamped
@@ -1504,6 +1504,12 @@ pub const Generator = struct {
             arch_state.headEntry(&xfm.arch_state),
             .{ .reserve = reserved_tokens, .end = ctx.cache.end_tokens },
         );
+        // The loop adapter's extra core-pass entries bound their own QSA histories at the same rows.
+        prefix_arch.aux.reserveQsaHistoryWithHead(
+            ctx.loop_entries,
+            null,
+            .{ .reserve = reserved_tokens, .end = ctx.cache.end_tokens },
+        );
 
         if (prompt_ids.len > 1) {
             final_start = loop_end;
@@ -1569,7 +1575,7 @@ pub const Generator = struct {
                         if (options.cancelled_checkpoint_sink) |sink| {
                             sink.forwarded = ssm_cp_offset + pos;
                             if (ssm_checkpoints.items.len > 0) {
-                                if (ctx.ssm_entries) |ents| {
+                                if (ctx.ssm_entries_all orelse ctx.ssm_entries) |ents| {
                                     prefix_arch.aux.commitQsaHistoryToLatest(ssm_checkpoints.items, ents, xfm.s) catch {};
                                 }
                                 if (ssm_checkpoints.toOwnedSlice(allocator)) |owned| {

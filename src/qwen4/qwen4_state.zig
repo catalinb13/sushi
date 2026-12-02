@@ -16,6 +16,7 @@ const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+const qwen4_loop = @import("qwen4_loop.zig");
 const model = @import("../model.zig");
 const mtp_mod = @import("../mtp.zig");
 const sushi_exl3 = @import("sushi_exl3");
@@ -38,6 +39,8 @@ pub const State = struct {
     qsa_score_bank_builds: usize = 0,
     /// The MTP head, loaded when the pack carries `mtp.*`.
     mtp: ?qwen4_forward.Qwen4Mtp = null,
+    /// The pack's recurrent-depth sidecar (`mlx/default_t2`), when it is a looped pack.
+    loop: ?*qwen4_loop.Adapter = null,
     /// Whose per-request state the head currently holds (`qwen4MtpActivate`).
     mtp_owner: ?*qwen4_forward.Qwen4MtpState = null,
     /// GatedDeltaNet decode constants, built on first use: ones([dk]) for the parameter-free rms_norm, the bf16
@@ -131,6 +134,8 @@ pub const State = struct {
         self.qsa_pooled_rope.deinit();
         if (self.mtp) |*m| m.deinit(allocator);
         self.mtp = null;
+        if (self.loop) |l| l.deinit();
+        self.loop = null;
         if (self.model) |st| {
             st.deinit();
             allocator.destroy(st);
@@ -327,10 +332,18 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         if (stream.?.engine.plan.resident) try stream.?.engine.startAsyncResidentLoad();
     }
     log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (config.expert_streaming and st.table.bits == 16) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+    const loop_dir: []const u8 = if (config.ngram_table_path) |p| std.fs.path.dirname(p) orelse "" else if (config.expert_source_dir) |d| d else "";
+    var loop: ?*qwen4_loop.Adapter = null;
+    if (loop_dir.len > 0) {
+        loop = try qwen4_loop.Adapter.load(std.Io.Threaded.global_single_threaded.io(), allocator, loop_dir);
+        if (loop) |l| log.info("[qwen4] loop adapter: T={d}, core {d}..{d}, hc={d}, hidden={d}, mixers={d}, loopcd omega={d}\n", .{ l.num_passes, l.core_start, l.core_end, l.hc, l.hidden, l.mixer_layers.len, l.loop_cd_omega });
+    }
+    errdefer if (loop) |l| l.deinit();
     self.* = .{
         .model = st,
         .mixer = mixer,
         .mtp = mtp,
+        .loop = loop,
         .decode_async_ladder = qwen4_forward.qwen4DecodeLadderStride(
             if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
         ),

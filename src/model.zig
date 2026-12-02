@@ -143,6 +143,8 @@ pub const ModelConfig = struct {
     quant_bits: u32 = 0,
     quant_group_size: u32 = 64,
     quant_mode: QuantMode = .affine,
+    /// Extra per-slot state entries for a recurrent-depth (looped) pack's repeated core layers; 0 = none.
+    loop_entries: u32 = 0,
     expert_streaming: bool = false,
     /// The streaming plan holds every routed expert (`CachePlan.resident`): no union workspace, no misses.
     expert_resident: bool = false,
@@ -629,6 +631,29 @@ pub const ModelConfig = struct {
         return n;
     }
 
+    /// Extra full-attention cache layers a looped pack's repeated core holds (0 otherwise): the core's full-attention
+    /// layers, which get their own KV slots past the base pass. Ceil, so an unaligned core never under-bills.
+    pub fn loopAttnCacheLayers(self: *const ModelConfig) u32 {
+        if (self.loop_entries == 0) return 0;
+        if (self.full_attention_interval == 0) return self.loop_entries;
+        return (self.loop_entries + self.full_attention_interval - 1) / self.full_attention_interval;
+    }
+
+    /// Extra linear-attention (recurrent-state) layers a looped pack's repeated core holds.
+    pub fn loopLinearLayers(self: *const ModelConfig) u32 {
+        return self.loop_entries -| self.loopAttnCacheLayers();
+    }
+
+    /// Attention layers the per-slot cache actually carries: the base pass's plus the loop's extra pass.
+    pub fn attnCacheLayersBilled(self: *const ModelConfig) u64 {
+        return @as(u64, self.attnCacheLayerCount()) + self.loopAttnCacheLayers();
+    }
+
+    /// Linear layers whose recurrent state a checkpoint actually carries.
+    pub fn linearLayersBilled(self: *const ModelConfig) u64 {
+        return @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount() + self.loopLinearLayers();
+    }
+
     /// Dense (bf16) KV-cache bytes ONE token occupies across the whole model.
     /// The uniform `layers × 2 × kv_heads × head_dim` formula is wrong on a
     /// hybrid MLA arch in both terms: only `attnCacheLayerCount` layers cache
@@ -739,7 +764,7 @@ pub const ModelConfig = struct {
 
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
         if (arch_config.kvBytesPerToken(self)) |bytes| return bytes;
-        if (self.fact("latent_kv")) return @as(u64, self.attnCacheLayerCount()) * self.mla_kv_lora_rank * 2;
+        if (self.fact("latent_kv")) return self.attnCacheLayersBilled() * self.mla_kv_lora_rank * 2;
         // A ringed arch pays per token only on its global layers; the sliding
         // half is `swaRingBytes`, a constant. Both halves land in the same
         // commit — billing the ring before the storage rings is an under-bill,
@@ -768,7 +793,7 @@ pub const ModelConfig = struct {
             @as(u64, self.num_attention_heads)
         else
             @as(u64, self.num_key_value_heads);
-        return @as(u64, self.attnCacheLayerCount()) * heads * widths * 2;
+        return self.attnCacheLayersBilled() * heads * widths * 2;
     }
 
     /// Dense bf16 bytes of QSA indexer history ONE token occupies: the pooled
@@ -778,7 +803,7 @@ pub const ModelConfig = struct {
     /// (copies + score bank) is `server.statePerTokenBilled`.
     pub fn qsaHistoryBytesPerToken(self: *const ModelConfig) u64 {
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
-        const n = @as(u64, self.attnCacheLayerCount());
+        const n = self.attnCacheLayersBilled();
         const ratio = @max(@as(u64, self.indexer_compress_ratio), 1);
         return n * self.qsaPooledRowBytes() / ratio;
     }
@@ -792,7 +817,7 @@ pub const ModelConfig = struct {
     /// full-attn layer, context-independent, billed once per slot.
     pub fn qsaRingBytes(self: *const ModelConfig) u64 {
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
-        const n = @as(u64, self.attnCacheLayerCount());
+        const n = self.attnCacheLayersBilled();
         const hd = @as(u64, self.indexer_head_dim);
         // Native GLM retains only the incomplete pool's key/gate pairs.
         if (self.fact("latent_kv")) return n * (@as(u64, self.indexer_compress_ratio) -| 1) * hd * 2 * 2;
@@ -806,7 +831,7 @@ pub const ModelConfig = struct {
         if (self.fact("latent_kv")) return 0;
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
         if (@import("arch/kernels.zig").scoreFusedFor(self, 1, @intCast(self.indexer_n_heads), @intCast(self.indexer_head_dim))) return 0;
-        const n = @as(u64, self.attnCacheLayerCount());
+        const n = self.attnCacheLayersBilled();
         const hd = @as(u64, self.indexer_head_dim);
         const ratio = @max(@as(u64, self.indexer_compress_ratio), 1);
         return n * hd * 4 / ratio;
@@ -816,7 +841,7 @@ pub const ModelConfig = struct {
     /// The QSA key history is not here (it lands on the newest checkpoint only).
     pub fn ssmCheckpointBytes(self: *const ModelConfig) u64 {
         if (self.linear_num_value_heads == 0) return 0;
-        const linear_layers: u64 = @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount();
+        const linear_layers: u64 = self.linearLayersBilled();
         if (linear_layers == 0) return 0;
         const state: u64 = @as(u64, self.linear_num_value_heads) *
             @as(u64, self.linear_value_head_dim) * @as(u64, self.linear_key_head_dim) * self.recurrentStateBytes();
@@ -1026,7 +1051,7 @@ pub const ModelConfig = struct {
     /// window rather than the sequence. Dividing the per-token bill by every
     /// caching layer under-bills a ringed arch by 48/9.
     pub fn kvPerTokenLayerCount(self: *const ModelConfig) u32 {
-        if (self.swaRingTokens() == 0) return self.attnCacheLayerCount();
+        if (self.swaRingTokens() == 0) return @intCast(self.attnCacheLayersBilled());
         var n: u32 = 0;
         var li: u32 = 0;
         while (li < self.num_hidden_layers) : (li += 1) {

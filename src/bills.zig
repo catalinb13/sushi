@@ -2204,7 +2204,7 @@ pub fn diskBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64
     const points = (config.ssmCheckpointBytes() +| kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     const rows = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| config.qsaHistoryBytesPerToken() +| points;
     if (arch_config.fact(config, "kda_state") or !config.longCtxGated() or !mtpHeadDefaultOn(config)) return rows;
-    const layers = config.attnCacheLayerCount();
+    const layers = config.attnCacheLayersBilled();
     if (layers == 0) return rows;
     return rows +| mtpHeadKvBytesPerToken(config) +| config.qsaHistoryBytesPerToken() / layers;
 }
@@ -2945,7 +2945,7 @@ pub fn commitTrimBytes(config: *const model_mod.ModelConfig, seq: u64, max_token
 pub fn commitQsaCopyBytes(config: *const model_mod.ModelConfig, keep_rows: u64) u64 {
     if (config.qsaHistoryBytesPerToken() == 0) return 0;
     const blocks: u64 = @intCast(trunk.keptPooledBlocks(@intCast(keep_rows), @intCast(@max(config.indexer_compress_ratio, 1))));
-    return @as(u64, config.attnCacheLayerCount()) *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
+    return config.attnCacheLayersBilled() *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
 }
 
 /// What a decode step that passes the cap of a ringed arch's sliding layers holds beside their live rings: every layer's ring
