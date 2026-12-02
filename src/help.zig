@@ -112,6 +112,10 @@ const shared =
     \\                      (otherwise generation_config.json, then 1.0 = off)
     \\  --top-k <n>         Serve-mode default top_k for requests that omit it
     \\                      (otherwise generation_config.json, then 0 = off)
+    \\  --min-p <f>         Serve-mode default min_p (0 = off, at most 1) for requests
+    \\                      that omit it (no model default; 0 = off)
+    \\  --tools-think-cap <word>  Cap thinking on tool-carrying chat requests at an effort
+    \\                      word's decode budget (off, minimal, low, medium; default off)
     \\  --timeout <n>       Stall timeout in seconds: abort a request after n seconds
     \\                      WITHOUT producing a token (default: 300, 0=none). A request
     \\                      that keeps generating never times out, however long it runs.

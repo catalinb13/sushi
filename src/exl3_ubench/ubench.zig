@@ -417,7 +417,7 @@ const RG_LAYOUTS = [_]RgLayout{
     .{ .key = "k45h", .rates = &.{ .{ 64, 64, 64 }, .{ 80, 80, 80 } }, .sizes = &.{ 435, 77 }, .prefill = true, .picks = &rep(10, &odds(14, 6)) },
 };
 
-const Arm = enum { uniform, masked, grouped };
+const Arm = enum { uniform, masked, grouped, ragged, group2, group4 };
 
 fn bf16(v: f32) u16 {
     return @truncate(@as(u32, @bitCast(v)) >> 16);
@@ -505,6 +505,7 @@ fn rgStep(st: RgStep, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!ml
         .uniform => root.moe(s, x3, c.uniform, ids, c.scores, dec, false),
         .masked => root.moeGroups(s, x3, c.rb.views[0..c.rb.count], ids, c.scores, dec, false),
         .grouped => root.moeRagged(s, x3, c.rb, ids, c.scores, dec, false, null, null),
+        .ragged, .group2, .group4 => root.moeRagged(s, x3, c.rb, ids, c.scores, dec, false, null, null),
     };
     switch (st.arm) {
         .uniform => {
@@ -519,6 +520,16 @@ fn rgStep(st: RgStep, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!ml
             return addTail(s, y, c.shared, c.logit);
         },
         .grouped => unreachable,
+        .ragged, .group2, .group4 => {
+            const prev = rate_groups.group_force;
+            defer rate_groups.group_force = prev;
+            rate_groups.group_force = switch (st.arm) {
+                .group2 => 2,
+                .group4 => 4,
+                else => null,
+            };
+            return root.moeRagged(s, x3, c.rb, ids, c.scores, dec, !one, null, null);
+        },
     }
 }
 
@@ -563,7 +574,10 @@ pub const exl3_rate_groups: report.Bench = .{
         .{ .name = "rows", .values = &.{ "1", "4", "512", "2048" } },
         .{ .name = "codebook", .values = &.{ "spec1", "pair1" }, .numeric = false },
     },
-    .arms = &.{ "uniform", "masked", "grouped" },
+    // ragged: the SERVED rate-grouped decode (`moeRagged`, the engine's path — never `.grouped`, which is the
+    // ubench-only masked moeDecode). group2/group4: the same call with `group_force` set, i.e. the multi-row
+    // cooperative body the `groupedOn(inter >= 1536)` gate keeps off Flash-Next's 640.
+    .arms = &.{ "uniform", "masked", "grouped", "ragged", "group2", "group4" },
     .ref = "uniform",
     .run = runRateGroups,
 };
@@ -1247,18 +1261,19 @@ const GROUP_RATES = [_]GroupRate{
     .{ .name = "mcg64", .n = 64, .dec = MCG_W15 },
     .{ .name = "stq36", .n = 36, .dec = kernels.SPEC1_W15 },
     .{ .name = "stq42", .n = 42, .dec = kernels.SPEC1_W15 },
+    .{ .name = "stq64", .n = 64, .dec = kernels.SPEC1_W15 },
 };
 
 pub const grouped_decode: report.Bench = .{
     .name = "shared.exl3_grouped_decode",
     .scope = .shared,
-    .what = "EXL3 decode chain at 1 to 8 rows with verify rows sharing expert reads: ungrouped, prepared, pairs and the member capacity sized to the rows",
+    .what = "EXL3 decode chain at 1 to 9 rows with verify rows sharing expert reads: ungrouped, prepared, pairs and the member capacity sized to the rows",
     .unit = .us,
     .steps = 32,
     .axes = &.{
         .{ .name = "geometry", .values = &.{ "flash", "deepseek" }, .numeric = false },
-        .{ .name = "rate", .values = &.{ "mcg32", "mcg40", "mcg48", "mcg64", "stq36", "stq42" }, .numeric = false },
-        .{ .name = "rows", .values = &.{ "1", "2", "3", "4", "6", "8" } },
+        .{ .name = "rate", .values = &.{ "mcg32", "mcg40", "mcg48", "mcg64", "stq36", "stq42", "stq64" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "1", "2", "3", "4", "6", "8", "9" } },
         .{ .name = "carry", .values = &.{ "0", "0.5" }, .numeric = false },
     },
     .arms = &kernels.GROUP_ARMS,
@@ -1727,7 +1742,9 @@ pub const trunk_rows: report.Bench = .{
         .{ .name = "rows", .values = &.{ "1", "2", "3", "5", "8", "256" } },
     },
     // simd: the SIMD rows arm at every width, the per-shape alternative to exact's NAX that keeps a row's bytes.
-    .arms = &.{ "served", "exact", "gemv", "mxfp8", "affine4", "floor", "simd" },
+    // gemm: the sorted/window GEMM body (the prefill arm, `simdgroup_matrix` off NAX) at every width — what the
+    // rows arm would cost if the per-row FMA term were amortised. Its sum order is not the rows arm's.
+    .arms = &.{ "served", "exact", "gemv", "mxfp8", "affine4", "floor", "simd", "gemm" },
     .ref = "served",
     .opts = &.{
         .{ .name = "k", .help = "the trunk's bits a weight (4, the 1.75bpw pack's, by default; 5 the 2.7bpw pack's); the head stays K6" },
@@ -1792,10 +1809,15 @@ fn trunkStep(t: Trunk, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!m
     const dec = kernels.SPEC1_W15;
     const sh = t.sh;
     switch (t.arm) {
-        0, 1, 2, 6 => {
+        0, 1, 2, 6, 7 => {
             const served = t.rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_MAX));
             const opts: root.linear.Opts = .{ .rows = .{ .exact = t.arm == 1, .wide = t.arm == 1 } };
-            root.linear.force_arm = if (t.arm == 2 and served) .gemv else if (t.arm == 6 and served) .rows else null;
+            root.linear.force_arm = if (!served) null else switch (t.arm) {
+                2 => .gemv,
+                6 => .rows,
+                7 => .gemm,
+                else => null,
+            };
             project_rows.nax_force = if (t.arm == 6) false else null;
             defer {
                 root.linear.force_arm = null;

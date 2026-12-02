@@ -215,11 +215,6 @@ pub const Ctx = struct {
     /// chunk's settle so the chunk's arrays go.
     verify_rows: bool = false,
 
-    /// Marks the forward a speculative verify block (`on`) or not.
-    pub fn setVerifyRows(self: *Ctx, on: bool) void {
-        self.verify_rows = on;
-    }
-
     pub fn mrope(self: *const Ctx) ?mrope_mod.PositionContext {
         const pos = self.mrope_pos orelse return null;
         return .{ .pos = pos, .total = self.mrope_total, .delta = self.mrope_delta };
@@ -333,8 +328,13 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     }
     log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (config.expert_streaming and st.table.bits == 16) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
     const loop_dir: []const u8 = if (config.ngram_table_path) |p| std.fs.path.dirname(p) orelse "" else if (config.expert_source_dir) |d| d else "";
+    const loop_off = if (std.c.getenv("SUSHI_LOOP")) |v| blk: {
+        const sval = std.mem.span(v);
+        break :blk std.mem.eql(u8, sval, "0") or std.mem.eql(u8, sval, "off") or std.mem.eql(u8, sval, "false");
+    } else false;
     var loop: ?*qwen4_loop.Adapter = null;
-    if (loop_dir.len > 0) {
+    if (loop_dir.len > 0 and loop_off) log.info("[qwen4] loop disabled by SUSHI_LOOP\n", .{});
+    if (loop_dir.len > 0 and !loop_off) {
         loop = try qwen4_loop.Adapter.load(std.Io.Threaded.global_single_threaded.io(), allocator, loop_dir);
         if (loop) |l| log.info("[qwen4] loop adapter: T={d}, core {d}..{d}, hc={d}, hidden={d}, mixers={d}, loopcd omega={d}\n", .{ l.num_passes, l.core_start, l.core_end, l.hc, l.hidden, l.mixer_layers.len, l.loop_cd_omega });
     }

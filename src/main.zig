@@ -316,6 +316,8 @@ fn runCli(init: std.process.Init) !void {
     var temp_flag: ?f32 = null;
     var top_p_flag: ?f32 = null;
     var top_k_flag: ?u32 = null;
+    var min_p_flag: ?f32 = null;
+    var tools_think_cap_flag: ?[]const u8 = null;
     var ctx_size: u32 = 0; // 0 = use model default
     var timeout: u32 = 300; // seconds, 0 = no timeout
     var no_vision = false;
@@ -437,6 +439,22 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--top-k") and flag_value.follows(args, i)) {
             i += 1;
             top_k_flag = flagInt(u32, "--top-k", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--min-p") and flag_value.follows(args, i)) {
+            i += 1;
+            min_p_flag = flag_value.parseMinP(args[i]) orelse {
+                log.err("--min-p: expected a number from 0 (off) to 1; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--tools-think-cap") and flag_value.follows(args, i)) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "off") or std.mem.eql(u8, args[i], "none")) {
+                tools_think_cap_flag = null;
+            } else if (effort_mod.parseEffort(args[i]) != null) {
+                tools_think_cap_flag = args[i];
+            } else {
+                log.err("--tools-think-cap: expected off, minimal, low, medium, high, xhigh or max; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
         } else if (std.mem.eql(u8, args[i], "--ctx-size") and flag_value.follows(args, i)) {
             i += 1;
             ctx_size = flagInt(u32, "--ctx-size", args[i], 0);
@@ -972,6 +990,8 @@ fn runCli(init: std.process.Init) !void {
         .temperature = temp_flag,
         .top_p = top_p_flag,
         .top_k = top_k_flag,
+        .min_p = min_p_flag,
+        .tools_think_cap = tools_think_cap_flag,
     };
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
@@ -1381,6 +1401,8 @@ const LaunchServe = struct {
     temperature: ?f32,
     top_p: ?f32,
     top_k: ?u32,
+    min_p: ?f32,
+    tools_think_cap: ?[]const u8,
 
     fn serverConfig(self: LaunchServe) server_state.ServerConfig {
         return .{
@@ -1390,6 +1412,8 @@ const LaunchServe = struct {
             .default_temperature = self.temperature,
             .default_top_p = self.top_p,
             .default_top_k = self.top_k,
+            .default_min_p = self.min_p,
+            .tools_think_cap = self.tools_think_cap,
         };
     }
 };
@@ -1614,11 +1638,15 @@ test "both boot modes build their server defaults from the same launch flags" {
         .temperature = 0.3,
         .top_p = 0.8,
         .top_k = 20,
+        .min_p = 0.05,
+        .tools_think_cap = "low",
     };
     const cfg = launch.serverConfig();
     try std.testing.expectEqual(@as(?f32, 0.3), cfg.default_temperature);
     try std.testing.expectEqual(@as(?f32, 0.8), cfg.default_top_p);
     try std.testing.expectEqual(@as(?u32, 20), cfg.default_top_k);
+    try std.testing.expectEqual(@as(?f32, 0.05), cfg.default_min_p);
+    try std.testing.expectEqualStrings("low", cfg.tools_think_cap.?);
     try std.testing.expectEqual(@as(u32, 4096), cfg.default_max_tokens);
     try std.testing.expectEqual(@as(u32, 32768), cfg.max_context_size);
 
@@ -1626,9 +1654,13 @@ test "both boot modes build their server defaults from the same launch flags" {
     unset.temperature = null;
     unset.top_p = null;
     unset.top_k = null;
+    unset.min_p = null;
+    unset.tools_think_cap = null;
     const none = unset.serverConfig();
     try std.testing.expectEqual(@as(?f32, null), none.default_temperature);
     try std.testing.expectEqual(@as(?u32, null), none.default_top_k);
+    try std.testing.expectEqual(@as(?f32, null), none.default_min_p);
+    try std.testing.expectEqual(@as(?[]const u8, null), none.tools_think_cap);
 }
 
 test "launch flags: --prefill-chunk is gone and refuses by name, naming both replacements and their values" {

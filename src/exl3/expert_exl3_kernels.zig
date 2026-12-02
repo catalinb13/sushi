@@ -975,6 +975,36 @@ pub const GEMM_SORTED_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     "(trellis + (((size_t)eid * (size_t)IT * (size_t)OT + ((((size_t)(ot >> 1u) * (size_t)IT + tk) << 1u) + (ot & 1u))) * PACKED_HW));",
 );
 
+/// `GEMM_SORTED_SOURCE` over two trellis planes and two output planes, selected by the grid's z index:
+/// one launch computes the gate and up projections beside each other, so the pair costs one dispatch and
+/// one window-table walk instead of two. The planes are bound to local pointers once per threadgroup — an
+/// inline select at each load costs ~4% on this instruction-bound body.
+fn gemmSortedPairSourceFull(comptime base: [:0]const u8) [:0]const u8 {
+    return metalReplaceFound(
+        metalReplaceFound(
+            metalReplaceFound(
+                metalReplaceFound(
+                    base,
+                    "uint ot = uint(threadgroup_position_in_grid.x);",
+                    "uint ot = uint(threadgroup_position_in_grid.x);\n" ++
+                        "const bool upper = threadgroup_position_in_grid.z != 0u;\n" ++
+                        "const device half* xp = upper ? x2 : x;\n" ++
+                        "const device uint16_t* tp = upper ? trellis2 : trellis;\n" ++
+                        "device half* yp = upper ? y2 : y;",
+                ),
+                "(const device uint*)(trellis + ",
+                "(const device uint*)(tp + ",
+            ),
+            "x[(size_t)base_r",
+            "xp[(size_t)base_r",
+        ),
+        "y[(size_t)(run0 + rr)",
+        "yp[(size_t)(run0 + rr)",
+    );
+}
+pub const GEMM_SORTED_PAIR_SOURCE: [:0]const u8 = gemmSortedPairSourceFull(GEMM_SORTED_SOURCE);
+pub const GEMM_SORTED_PAIR_TM_SOURCE: [:0]const u8 = gemmSortedPairSourceFull(GEMM_SORTED_TM_SOURCE);
+
 /// Test and GEMM-bench seam: dispatch GEMM_NAX_REFERENCE_SOURCE instead.
 pub var nax_reference_override: bool = false;
 var gemm_nax_ref_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -1124,6 +1154,16 @@ pub const FINISH_SOURCE: [:0]const u8 =
 ;
 
 var gemm_sorted_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var gemm_sorted_pair_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+/// Test seam: the fused gate+up launch is numerically correct (see "pair GEMM planes") but measured slower
+/// on prefill than two launches (216-329 vs 342 tok/s), so it is opt-in only.
+pub var pair_gemm_on: ?bool = null;
+fn pairGemmOn() bool {
+    if (pair_gemm_on) |v| return v;
+    const e = std.c.getenv("SUSHI_PAIR_GEMM") orelse return false;
+    return std.mem.eql(u8, std.mem.span(e), "1");
+}
+var gemm_sorted_pair_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var gemm_simdmat_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var gemm_sorted_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var gemm_simdmat_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -1154,11 +1194,14 @@ const UnaryKey = struct { dim: c_int, topk: c_int };
 const GemmSortedKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, win: c_int, n: u32 };
 
 pub const GEMM_WINDOW_ROWS: c_int = 32;
+/// Default sorted-GEMM window on non-NAX GPUs: improves simdgroup-matrix occupancy.
+const GEMM_WINDOW_ROWS_SIMD: c_int = 24;
 
 /// Maximum run supported by all sorted-GEMM bodies; larger runs leave tail rows unwritten.
 const GEMM_WINDOW_MAX_ROWS: c_int = 32;
 
 var gemm_win_cached: ?c_int = null;
+var gemm_win_env_cached: ?(?c_int) = null;
 var gemm_align_cached: ?bool = null;
 
 /// null = not a window these kernels run, so the default stands.
@@ -1171,15 +1214,19 @@ fn resolveGemmWindowRows(raw: ?[]const u8) ?c_int {
 
 pub fn gemmWindowRows() c_int {
     if (gemm_win_cached) |v| return v;
-    const v = blk: {
-        const p = std.c.getenv("SUSHI_EXL3_GEMM_WIN") orelse break :blk GEMM_WINDOW_ROWS;
-        const raw = std.mem.span(p);
-        if (resolveGemmWindowRows(raw)) |n| break :blk n;
-        log.warn("[exl3] SUSHI_EXL3_GEMM_WIN={s} is not a window in 1..{d}; keeping {d}\n", .{ raw, GEMM_WINDOW_MAX_ROWS, GEMM_WINDOW_ROWS });
-        break :blk GEMM_WINDOW_ROWS;
-    };
-    gemm_win_cached = v;
-    return v;
+    if (gemm_win_env_cached == null) {
+        gemm_win_env_cached = blk: {
+            const p = std.c.getenv("SUSHI_EXL3_GEMM_WIN") orelse break :blk null;
+            const raw = std.mem.span(p);
+            if (resolveGemmWindowRows(raw)) |n| break :blk n;
+            log.warn("[exl3] SUSHI_EXL3_GEMM_WIN={s} is not a window in 1..{d}; keeping device default\n", .{ raw, GEMM_WINDOW_MAX_ROWS });
+            break :blk null;
+        };
+    }
+    if (gemm_win_env_cached) |o| {
+        if (o) |v| return v;
+    }
+    return if (gemmNaxOn()) GEMM_WINDOW_ROWS else GEMM_WINDOW_ROWS_SIMD;
 }
 
 pub fn gemmWindowAligned() bool {
@@ -1199,6 +1246,7 @@ var finish_cfgs: kernel_src.CfgCache(FinishKey, 8) = .{};
 var gemm_sorted_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
 var gemm_simdmat_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
 var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_sorted_pair_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
 var gemm_nax_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 pub var gemm_nax_failed: bool = false;
 /// A NAX launch has worked in this process. A launch that fails after that is the launch's own failure (a pass the
@@ -1416,6 +1464,15 @@ fn getGemmSortedKernel(order: TileOrder) !mlx.mlx_fast_metal_kernel {
     };
 }
 
+
+fn getGemmSortedPairKernel(order: TileOrder) !mlx.mlx_fast_metal_kernel {
+    const ins = [_][*:0]const u8{ "x", "x2", "trellis", "trellis2", "eids", "wstarts", "wnlive" };
+    const outs = [_][*:0]const u8{ "y", "y2" };
+    return switch (order) {
+        .pack => kernel_src.codebookKernel(&gemm_sorted_pair_kernel, "sushi_exl3_k4_gemm_sorted_pair", &ins, &outs, GEMM_SORTED_PAIR_SOURCE),
+        .tile_major => kernel_src.codebookKernel(&gemm_sorted_pair_tm_kernel, "sushi_exl3_k4_gemm_sorted_pair_tm", &ins, &outs, GEMM_SORTED_PAIR_TM_SOURCE),
+    };
+}
 fn getGemmSimdmatKernel(order: TileOrder) !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{ "x", "trellis", "eids", "wstarts", "wnlive" };
     const outs = [_][*:0]const u8{"y"};
@@ -1429,6 +1486,22 @@ fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 8), key: GemmSortedK
     if (cache.get(key)) |c| return c;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ key.rows, key.out_dim }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", key.in_dim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", key.out_dim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WIN", key.win));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NHW", @intCast(key.n)));
+    cache.put(key, c);
+    return c;
+}
+
+/// `sortedGemmCfg` with the pair kernel's two output planes.
+fn sortedGemmPairCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 8), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
+    if (cache.get(key)) |c| return c;
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ key.rows, key.out_dim }, 2, .float16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ key.rows, key.out_dim }, 2, .float16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", key.in_dim));
@@ -1664,6 +1737,53 @@ pub fn innerGemmSortedTableOrderedInto(
     into: mlx.mlx_array,
 ) !mlx.mlx_array {
     return gemmSortedInto(s, x, trellis, eids, win, aligned, tab, order, into);
+}
+
+/// `innerGemmSortedTable` over two trellis planes in one launch: the gate and up projections of a sorted
+/// window table, each written to its own plane of the output's shape.
+pub fn innerGemmSortedTablePair(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    gate_t: mlx.mlx_array,
+    up_t: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    tab: WindowTable,
+    order: TileOrder,
+) ![2]mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    const tsh = mlx.getShape(gate_t);
+    if (xsh.len != 2 or tsh.len != 4) return error.BadExl3Shape;
+    if (win <= 0 or win > GEMM_WINDOW_MAX_ROWS) return error.BadExl3Shape;
+    if (tab.nwin <= 0) return error.BadExl3Shape;
+    const n = xsh[0];
+    const in_dim = xsh[1];
+    const out_dim = tsh[2] * 16;
+    const rate = try packedRate(tsh[3]);
+    if (tsh[1] * 16 != in_dim) return error.BadExl3Shape;
+    const key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = win, .n = rate.n };
+    const cfg = try sortedGemmPairCfg(&gemm_sorted_pair_cfgs, key);
+    // The pack body takes its grid in threads, one 128-thread group per output tile (see gemmSortedInto).
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tsh[2] * 128, tab.nwin, 2));
+    const k = try getGemmSortedPairKernel(order);
+    const inputs = [_]mlx.mlx_array{ x, x2, gate_t, up_t, eids, tab.starts, tab.nlives };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(outputs) != 2) return error.Exl3GemmLaunchFailed;
+    var pair: [2]mlx.mlx_array = undefined;
+    for (&pair) |*o| o.* = mlx.mlx_array_new();
+    errdefer {
+        for (pair) |o| {
+            _ = mlx.mlx_array_free(o);
+        }
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&pair[0], outputs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pair[1], outputs, 1));
+    return pair;
 }
 
 /// A kernel's one output, fresh or written over `into` (the engine's only).
@@ -2990,6 +3110,10 @@ pub fn moeSwigluFusedWithShared(
     const topk = @divExact(nslots, rows);
     const inter = tsh[2] * 16;
     const prepared = preparedMidOn(hidden, inter, tsh[0], topk, rows, out_dtype) and mlx.mlx_array_dtype(x) == .bfloat16;
+    if (rows >= 2 and prep_chain_reports < 4) {
+        prep_chain_reports += 1;
+        log.info("[exl3-decode] prepared chain {s} rows={d} hidden={d} inter={d} experts={d} topk={d} dtype={s}\n", .{ if (prepared) "engaged" else "declined", rows, hidden, inter, tsh[0], topk, @tagName(mlx.mlx_array_dtype(x)) });
+    }
     const group = decodeGroupFor(prepared, rows, nslots);
     // A one-row pair keeps preparing its own K span: the extra prepare dispatch costs it more than it saves.
     const inners = if (prepared and rows >= 2 and !pair_selfprep_for_test) blk: {
@@ -3163,13 +3287,19 @@ pub fn moePrefill(
     const tab = if (metadata) |m| m.table else try gemmWindowTable(s, sorted_slots, nslots, win, aligned);
     defer _ = mlx.mlx_array_free(tab.starts);
     defer _ = mlx.mlx_array_free(tab.nlives);
-    const g_inner = try innerGemmSortedTable(s, prep[0], gate_t, sorted_slots, win, aligned, tab);
-    defer _ = mlx.mlx_array_free(g_inner);
-    try stageEval(g_inner, "gemm_gate");
-    const u_inner = try innerGemmSortedTable(s, prep[1], up_t, sorted_slots, win, aligned, tab);
-    defer _ = mlx.mlx_array_free(u_inner);
-    try stageEval(u_inner, "gemm_up");
-    const down_x = try midSwigluPrep(s, g_inner, u_inner, gate_svh, up_svh, down_suh, sorted_slots, mlx.getShape(g_inner)[1], nslots);
+    const gu: [2]mlx.mlx_array = if (pairGemmOn())
+        try innerGemmSortedTablePair(s, prep[0], prep[1], gate_t, up_t, sorted_slots, win, tab, .pack)
+    else blk: {
+        const g = try innerGemmSortedTable(s, prep[0], gate_t, sorted_slots, win, aligned, tab);
+        errdefer _ = mlx.mlx_array_free(g);
+        const u = try innerGemmSortedTable(s, prep[1], up_t, sorted_slots, win, aligned, tab);
+        break :blk .{ g, u };
+    };
+    defer _ = mlx.mlx_array_free(gu[0]);
+    defer _ = mlx.mlx_array_free(gu[1]);
+    try stageEval(gu[0], "gemm_gate");
+    try stageEval(gu[1], "gemm_up");
+    const down_x = try midSwigluPrep(s, gu[0], gu[1], gate_svh, up_svh, down_suh, sorted_slots, mlx.getShape(gu[0])[1], nslots);
     defer _ = mlx.mlx_array_free(down_x);
     try stageEval(down_x, "mid");
     const d_inner = try innerGemmSortedTable(s, down_x, down_t, sorted_slots, win, aligned, tab);
@@ -4161,6 +4291,84 @@ test "exl3 sorted GEMM matches host MUL1 on small shape" {
 
 test "exl3 sorted GEMM matches host MCG on small shape" {
     try sortedGemmSmallShape(.mcg);
+}
+
+test "exl3 pair GEMM planes match the single-plane kernel" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const fixture = exl3.fixtures.k4;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const header_len = std.mem.readInt(u64, fixture[0..8], .little);
+    const header = fixture[8 .. 8 + header_len];
+    const data = fixture[8 + header_len ..];
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, header, .{});
+    defer parsed.deinit();
+    const tm = parsed.value.object.get("trellis").?.object;
+    const lo: usize = @intCast(tm.get("data_offsets").?.array.items[0].integer);
+    const hi: usize = @intCast(tm.get("data_offsets").?.array.items[1].integer);
+    const bits = std.mem.bytesAsSlice(u16, data[lo..hi]);
+    const E: usize = 4;
+    const dim: usize = 128;
+    const n: usize = 8;
+    const tile_n = 8 * 8 * 64;
+    const stacked = try alloc.alloc(u16, E * tile_n);
+    for (0..E) |e| @memcpy(stacked[e * tile_n ..][0..tile_n], bits);
+    var prng = std.Random.DefaultPrng.init(47);
+    const rnd = prng.random();
+    const xh = try alloc.alloc(u16, n * dim);
+    for (xh) |*v| v.* = exl3.f32ToF16Bits(rnd.float(f32) * 2 - 1);
+    const eids = [_]u32{ 0, 0, 0, 0, 2, 2, 1, 1 };
+    const x_arr = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(n), @intCast(dim) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(x_arr);
+    const tr_arr = try host_side.made(mlx.mlx_array_new_data(stacked.ptr, &[_]c_int{ @intCast(E), 8, 8, 64 }, 4, .uint16));
+    defer _ = mlx.mlx_array_free(tr_arr);
+    const eid_a = try host_side.made(mlx.mlx_array_new_data(&eids, &[_]c_int{@intCast(n)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(eid_a);
+
+    const win = gemmWindowRows();
+    const aligned = gemmWindowAligned();
+    const tab = try gemmWindowTable(s, eid_a, @intCast(n), win, aligned);
+    defer _ = mlx.mlx_array_free(tab.starts);
+    defer _ = mlx.mlx_array_free(tab.nlives);
+
+    const one = try innerGemmSortedTable(s, x_arr, tr_arr, eid_a, win, aligned, tab);
+    defer _ = mlx.mlx_array_free(one);
+    var one_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(one_c);
+    try mlx.check(mlx.mlx_contiguous(&one_c, one, false, s));
+    try mlx.check(mlx.mlx_array_eval(one_c));
+    const o = mlx.mlx_array_data_float16(one_c) orelse return error.F16Unreadable;
+
+    const pair = try innerGemmSortedTablePair(s, x_arr, x_arr, tr_arr, tr_arr, eid_a, win, tab, .pack);
+    defer for (pair) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    for (pair, 0..) |p, plane| {
+        var c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_contiguous(&c, p, false, s));
+        try mlx.check(mlx.mlx_array_eval(c));
+        const got = mlx.mlx_array_data_float16(c) orelse return error.F16Unreadable;
+        var worst: f32 = 0;
+        var bad: usize = 0;
+        var first_bad: ?usize = null;
+        for (0..n * dim) |i| {
+            const a: f32 = @floatCast(@as(f16, @bitCast(o[i])));
+            const b: f32 = @floatCast(@as(f16, @bitCast(got[i])));
+            const d = @abs(a - b);
+            if (d > 1e-3) {
+                bad += 1;
+                if (first_bad == null) first_bad = i;
+            }
+            worst = @max(worst, d);
+        }
+        if (first_bad) |i| std.debug.print("pair plane {d}: worst {e}, bad {d}/{d}, first bad i={d} (row {d} col {d}) single {e} pair {e}\n", .{ plane, worst, bad, n * dim, i, i / dim, i % dim, @as(f32, @floatCast(@as(f16, @bitCast(o[i])))), @as(f32, @floatCast(@as(f16, @bitCast(got[i])))) });
+        try t.expect(worst < 1e-3);
+    }
 }
 
 test "exl3 a NAX GEMM source the Metal toolchain rejects is declined at the probe, not at prefill" {
@@ -6155,6 +6363,22 @@ test "exl3 BF16 prefill on the simdgroup-matrix body no worse than composite aga
     try std.testing.expect(gemm_simdmat_engaged);
 }
 
+test "exl3 non-NAX default gemmWindowRows is 24 and preserves BF16 prefill parity" {
+    var env: SimdOnly = .{};
+    env.force();
+    defer env.restore();
+    const saved_env = gemm_win_env_cached;
+    gemm_win_env_cached = @as(?c_int, null);
+    defer gemm_win_env_cached = saved_env;
+    try std.testing.expectEqual(@as(c_int, 24), gemmWindowRows());
+    try std.testing.expectEqual(@as(c_int, 32), GEMM_WINDOW_ROWS);
+
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    gemm_simdmat_engaged = false;
+    try bf16TruthCaseAnyArm(.{ .e = 8, .hidden = 256, .inter = 128, .topk = 8, .rows = 65, .rate = .{ .n = 48 }, .dec = .{ .codebook = .mcg, .window = .w15 }, .seed = 318, .banks = SERVED_W12_BANKS, .x_scale = 3, .window_meta = true }, 24, false);
+    try std.testing.expect(gemm_simdmat_engaged);
+}
+
 test "exl3 sorted BF16 finish uses one dispatch and preserves f32 truth error" {
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
@@ -6234,6 +6458,19 @@ test "exl3 n40 decode BF16 rows no worse than composite against f32 truth" {
 }
 
 var prepared_mid_force: ?bool = null;
+var prep_chain_reports: u8 = 0;
+
+/// On SIMD-only GPUs (M1), prepared chain reads slot-prepared planes instead of re-deriving Hadamard per tile.
+var m1_prepare_force: ?bool = null;
+
+fn m1PrepareRow() bool {
+    if (m1_prepare_force) |v| return v;
+    return device.current().generation == 13;
+}
+
+fn preparedMidRow(rows: c_int) bool {
+    return rows >= 2 and m1PrepareRow();
+}
 
 test "exl3 n40 prepared mid adds one dispatch and preserves BF16 f32 truth" {
     prepared_mid_force = true;
@@ -6854,15 +7091,27 @@ fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, 
 
 fn preparedMidOn(hidden: c_int, inter: c_int, experts: c_int, topk: c_int, rows: c_int, dtype: mlx.mlx_dtype) bool {
     if (prepared_mid_force) |v| return v;
-    return hidden == 4096 and inter == 2048 and experts > 0 and experts <= 256 and topk == 8 and rows >= 1 and rows <= 8 and dtype == .bfloat16;
+    if (dtype != .bfloat16) return false;
+    if (hidden == 4096 and inter == 2048 and experts > 0 and experts <= 256 and topk == 8 and rows >= 1 and rows <= 8) return true;
+    return hidden == 2560 and inter == 640 and experts == 512 and topk == 10 and rows <= 9 and preparedMidRow(rows);
 }
 
-test "exl3 prepared mid keys on MiMo geometry, never on the rate, and excludes qwen and unmeasured widths" {
+test "exl3 prepared mid keys on MiMo geometry, never on the rate, and adds the M1 row only under its seam" {
     try std.testing.expect(preparedMidOn(4096, 2048, 256, 8, 1, .bfloat16));
     try std.testing.expect(preparedMidOn(4096, 2048, 256, 8, 8, .bfloat16));
     try std.testing.expect(!preparedMidOn(4096, 2048, 256, 8, 9, .bfloat16));
     try std.testing.expect(!preparedMidOn(4096, 2048, 256, 8, 1, .float16));
+    m1_prepare_force = false;
+    defer m1_prepare_force = null;
+    try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 3, .bfloat16));
+    m1_prepare_force = true;
+    try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 2, .bfloat16));
+    try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 8, .bfloat16));
+    try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 9, .bfloat16));
     try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 1, .bfloat16));
+    try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 10, .bfloat16));
+    try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 3, .float16));
+    try std.testing.expect(!preparedMidOn(2560, 640, 16, 10, 3, .bfloat16));
 }
 
 fn n48FunnelCase(cb: exl3.Codebook, rows: usize, seed: u64, decode: bool, prepared: ?bool) !void {

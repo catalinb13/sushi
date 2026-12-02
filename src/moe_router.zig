@@ -500,10 +500,27 @@ pub fn moeRouterTopKGate(
     if (gate) |gt| {
         const wn = mlx.mlx_array_size(gt.w);
         gate_dtype = mlx.mlx_array_dtype(gt.x);
-        if (rows != 1 or wn == 0 or wn > 16384 or wn % 8 != 0 or mlx.mlx_array_size(gt.x) != wn) return null;
+        if (rows < 1 or rows > 16 or wn == 0 or wn > 16384 or wn % 8 != 0 or mlx.mlx_array_size(gt.x) != @as(usize, @intCast(rows)) * wn) return null;
+        const wnc: c_int = @intCast(wn);
+        const gxs = mlx.getShape(gt.x);
+        if (gxs.len < 2 or gxs[gxs.len - 1] != wnc) return null;
+        const gstr = mlx.mlx_array_strides(gt.x);
+        if (gstr[gxs.len - 1] != 1) return null;
+        if (rows > 1) {
+            if (gstr[gxs.len - 2] != wnc) return null;
+            if (gxs.len > 2) {
+                var prod: c_int = wnc * gxs[gxs.len - 2];
+                var d: usize = gxs.len - 2;
+                while (d > 0) {
+                    d -= 1;
+                    if (gxs[d] > 1 and gstr[d] != prod) return null;
+                    prod *= gxs[d];
+                }
+            }
+        }
         if ((gate_dtype != .bfloat16 and gate_dtype != .float16) or mlx.mlx_array_dtype(gt.w) != gate_dtype or out_dtype != gate_dtype) return null;
         if (@divTrunc(tg, 32) - 1 < @as(c_int, @intCast((wn + 1023) / 1024))) return null;
-        gate_k = @intCast(wn);
+        gate_k = wnc;
     }
 
     // The whole point of the kernel is to spend ONE dispatch where the chain
@@ -533,7 +550,13 @@ pub fn moeRouterTopKGate(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, lsh.len, .uint32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, lsh.len, out_dtype));
         if (mode == .softmax_gate) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{1}, 1, out_dtype));
+            if (rows == 1) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{1}, 1, out_dtype));
+            } else if (lsh.len == 3) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{ lsh[0], lsh[1], 1 }, 3, out_dtype));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{ rows, 1 }, 2, out_dtype));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GK", gate_k));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "TX", gate_dtype));
         }
@@ -830,6 +853,97 @@ test "fused softmax router folds the shared-expert gate dot bit-identically to t
         var gi: [10]f32 = undefined;
         var ps: [10]f32 = undefined;
         var gs: [10]f32 = undefined;
+        try testReadF32(plain.inds, &pi, s);
+        try testReadF32(gated.inds, &gi, s);
+        try testReadF32(plain.norm_scores, &ps, s);
+        try testReadF32(gated.norm_scores, &gs, s);
+        try testing.expectEqualSlices(f32, &pi, &gi);
+        try testing.expectEqualSlices(f32, &ps, &gs);
+    }
+}
+
+test "fused softmax router folds the shared-expert gate dot across multiple rows bit-identically" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x6A7E_0003);
+    const rnd = prng.random();
+    moe_router_fused_override = true;
+    defer moe_router_fused_override = null;
+
+    const R: usize = 3;
+    const E: c_int = 512;
+    const K: c_int = 10;
+    const GK: usize = 2560;
+    const bf = struct {
+        fn f(buf: []const f32, shape: []const c_int, st: mlx.mlx_stream) !mlx.mlx_array {
+            const a32 = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, .bfloat16, st));
+            return out;
+        }
+    }.f;
+    const lbuf = try allocator.alloc(f32, R * @as(usize, @intCast(E)));
+    defer allocator.free(lbuf);
+    const xbuf = try allocator.alloc(f32, R * GK);
+    defer allocator.free(xbuf);
+    const wbuf = try allocator.alloc(f32, GK);
+    defer allocator.free(wbuf);
+
+    for (0..64) |_| {
+        for (lbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 8.0;
+        for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+        for (wbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
+        for (0..R) |r| {
+            const i = rnd.uintLessThan(usize, GK);
+            const j = rnd.uintLessThan(usize, GK);
+            if (i == j) continue;
+            xbuf[r * GK + i] = 65536.0;
+            wbuf[i] = 1.0;
+            xbuf[r * GK + j] = -65536.0;
+            wbuf[j] = 1.0;
+        }
+        const logits = try bf(lbuf, &.{ 1, @intCast(R), E }, s);
+        defer _ = mlx.mlx_array_free(logits);
+        const x = try bf(xbuf, &.{ 1, @intCast(R), @intCast(GK) }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const w_row = try bf(wbuf, &.{ 1, @intCast(GK) }, s);
+        defer _ = mlx.mlx_array_free(w_row);
+        const w_t = try transposeBf16Weight(w_row, s);
+        defer _ = mlx.mlx_array_free(w_t);
+        var w_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_flat);
+        try mlx.check(mlx.mlx_reshape(&w_flat, w_t, &[_]c_int{@intCast(GK)}, 1, s));
+        var w_vec = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_vec);
+        try mlx.check(mlx.mlx_contiguous(&w_vec, w_flat, false, s));
+
+        const want = try qmatmulBits(x, w_t, .{ .ctx = null }, .{ .ctx = null }, 0, 0, .affine, s);
+        defer _ = mlx.mlx_array_free(want);
+        const plain = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(plain.inds);
+        defer _ = mlx.mlx_array_free(plain.norm_scores);
+        const gated = (try moeRouterTopKGate(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = x, .w = w_vec })) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(gated.inds);
+        defer _ = mlx.mlx_array_free(gated.norm_scores);
+        defer _ = mlx.mlx_array_free(gated.gate_logit);
+        try testing.expect(gated.gate_logit.ctx != null);
+
+        var a: [R]f32 = undefined;
+        var b: [R]f32 = undefined;
+        try testReadF32(want, &a, s);
+        try testReadF32(gated.gate_logit, &b, s);
+        for (0..R) |r| {
+            try testing.expectEqual(@as(u32, @bitCast(a[r])), @as(u32, @bitCast(b[r])));
+        }
+        var pi: [R * 10]f32 = undefined;
+        var gi: [R * 10]f32 = undefined;
+        var ps: [R * 10]f32 = undefined;
+        var gs: [R * 10]f32 = undefined;
         try testReadF32(plain.inds, &pi, s);
         try testReadF32(gated.inds, &gi, s);
         try testReadF32(plain.norm_scores, &ps, s);

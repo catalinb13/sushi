@@ -55,6 +55,23 @@ pub fn samplingTopK(config: *const model_mod.ModelConfig, request: ?u32) u32 {
     return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.gen_top_k, 0);
 }
 
+/// min_p has no generation_config field on this engine, so the chain is body > `--min-p` > 0 (off).
+pub fn samplingMinP(request: ?f32) f32 {
+    return resolveSamplingDefault(f32, request, server_state.server_config.default_min_p, null, 0.0);
+}
+
+/// `--tools-think-cap`: the decode budget a tool-carrying request's thinking clamps to. The model's effort table
+/// answers first (the same arms `reasoningEffortFromWord` reads); without one, the surface-independent table does
+/// (`responses.effortBudget`). -1 = the word caps nothing (xhigh) or the arch has no such row.
+pub fn toolThinkCapBudget(word: []const u8, arms: ?[]const effort_mod.EffortArm) i32 {
+    if (arms) |table| {
+        const asked = effort_mod.parseEffort(word) orelse return -1;
+        const pick = effort_mod.resolve(table, asked) orelse return -1;
+        return pick.arm.budget orelse -1;
+    }
+    return responses_mod.effortBudget(word);
+}
+
 /// What `tool_choice: "none"` does at decode: ends the turn at the call opener. `eos_ids` is the generation's stop
 /// set (`owned` when this call allocated it).
 pub const NoneEnd = struct {
@@ -1251,23 +1268,37 @@ test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo
 test "the sampler values an omitted field gets: launch flag, else the model's generation_config, else the fallback" {
     const t = std.testing;
     const cfg_slot = &server_state.server_config;
-    const saved = .{ cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k };
+    const saved = .{ cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k, cfg_slot.default_min_p };
     defer {
-        cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k = saved;
+        cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k, cfg_slot.default_min_p = saved;
     }
     cfg_slot.default_temperature = null;
     cfg_slot.default_top_p = null;
     cfg_slot.default_top_k = null;
+    cfg_slot.default_min_p = null;
     var bare = model_mod.ModelConfig{};
     try t.expectEqual(@as(f32, 1.0), samplingTemperature(&bare, null));
     try t.expectEqual(@as(f32, 1.0), samplingTopP(&bare, null));
     try t.expectEqual(@as(u32, 0), samplingTopK(&bare, null));
+    try t.expectEqual(@as(f32, 0.0), samplingMinP(null));
     var tuned = model_mod.ModelConfig{ .gen_temperature = 0.6, .gen_top_p = 0.95, .gen_top_k = 20 };
     try t.expectEqual(@as(f32, 0.6), samplingTemperature(&tuned, null));
     try t.expectEqual(@as(u32, 20), samplingTopK(&tuned, null));
     cfg_slot.default_temperature = 0.3;
     try t.expectEqual(@as(f32, 0.3), samplingTemperature(&tuned, null));
     try t.expectEqual(@as(f32, 0.9), samplingTemperature(&tuned, 0.9));
+    cfg_slot.default_min_p = 0.05;
+    try t.expectEqual(@as(f32, 0.05), samplingMinP(null));
+    try t.expectEqual(@as(f32, 0.1), samplingMinP(0.1));
+}
+
+test "tool think cap: an effort word's decode budget, and no cap where the word has none" {
+    const t = std.testing;
+    try t.expectEqual(@as(i32, 1024), toolThinkCapBudget("minimal", null));
+    try t.expectEqual(@as(i32, 2048), toolThinkCapBudget("low", null));
+    try t.expectEqual(@as(i32, 8192), toolThinkCapBudget("medium", null));
+    try t.expectEqual(@as(i32, -1), toolThinkCapBudget("xhigh", null));
+    try t.expectEqual(@as(i32, -1), toolThinkCapBudget("bogus", null));
 }
 
 const CharResolved = struct { enable: bool, budget: i32, effort: ?[]const u8, from: ?[]const u8 = null, template: ?[]const u8 };

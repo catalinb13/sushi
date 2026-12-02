@@ -1038,8 +1038,10 @@ fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool, is_
         s = try replaceOnceAlloc(a, s, "float acc[ROWS][2][2] = {};", "float acc[ROW_CAP][2][2] = {};");
         s = try replaceOnceAlloc(a, s, "if constexpr (uint(ROWS) > 0u) {\n        constexpr uint RN = uint(ROWS) - 0u < 4u ? uint(ROWS) - 0u : 4u;", "if (uint(ROWS) > 0u) {\n        const uint RN = uint(ROWS) < 4u ? uint(ROWS) : 4u;");
         s = try replaceOnceAlloc(a, s, "if constexpr (uint(ROWS) > 4u) {\n        constexpr uint RN = uint(ROWS) - 4u < 4u ? uint(ROWS) - 4u : 4u;", "if constexpr (ROW_CAP > 4) { if (uint(ROWS) > 4u) {\n        const uint RN = uint(ROWS) - 4u < 4u ? uint(ROWS) - 4u : 4u;");
+        s = try replaceAllAlloc(a, s, "if constexpr (uint(ROWS) == 1u) {", "if (uint(ROWS) == 1u) {");
+        s = try replaceAllAlloc(a, s, "half4 xr[RN];", "half4 xr[4];");
         // Close the extra `{` opened by `if constexpr (ROW_CAP > 4) {` right after the second block.
-        s = try replaceOnceAlloc(a, s, "acc[4u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[4u + r][o][p >> 1u]));\n            }\n          }\n        }\n      }", "acc[4u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[4u + r][o][p >> 1u]));\n            }\n          }\n        }\n      } }");
+        s = try replaceOnceAlloc(a, s, "acc[4u + r][o][p >> 1u] = fma(float(i2.y), w2.y, fma(float(i2.x), w2.x, acc[4u + r][o][p >> 1u]));\n              }\n            }\n          }\n        }\n      }", "acc[4u + r][o][p >> 1u] = fma(float(i2.y), w2.y, fma(float(i2.x), w2.x, acc[4u + r][o][p >> 1u]));\n              }\n            }\n          }\n        }\n      } }");
         s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
     }
 
@@ -1446,6 +1448,60 @@ fn srcFzPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
     );
 }
 
+fn srcFzPrepSgu(comptime with_logit: bool) ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const prep_core = try std.mem.concat(a, u8, &.{ "const device half *suhu = suhg + uint(IDIM);\n", kernels.LANE_PREP_UNSORTED_SOURCE });
+            if (!with_logit) {
+                return buildFusedSource(
+                    a,
+                    kernels.PAIR_PREP_SOURCE,
+                    prep_core,
+                    &.{ "x", "suhg", "slots", "yg", "yu" },
+                    &.{ "IDIM", "TOPK" },
+                );
+            }
+            const logit_fc = try buildRidersBodyFc(a, riders_gated.LOGIT_CALC);
+            const b_body = try std.mem.concat(a, u8, &.{
+                "if (threadgroup_position_in_grid.x == uint(IDIM) / 128u) {\n",
+                "  const uint lane = thread_index_in_simdgroup;\n",
+                "  const int row = int(threadgroup_position_in_grid.y);\n",
+                "  const device bfloat16_t* xr = x + size_t(row) * uint(K);\n",
+                logit_fc,
+                "} else {\n",
+                prep_core,
+                "\n}\n",
+            });
+            return buildFusedSource(
+                a,
+                kernels.PAIR_PREP_SOURCE,
+                b_body,
+                &.{ "x", "suhg", "slots", "lw", "ls", "lb", "yg", "yu", "gl" },
+                &.{ "IDIM", "TOPK", "K", "LGS" },
+            );
+        }
+    }.f;
+}
+
+fn hdrFzPrepSguLg(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return buildRidersHeaderFc(a);
+}
+
+fn srcFzMidSgu(a: std.mem.Allocator, _: usize) ![]const u8 {
+    const a_clean = try fcCleanSource(a, kernels.DECODE_MID_SOURCE);
+    const a_clamped = try addFcClamp(a, a_clean);
+    const b_raw = try std.mem.concat(a, u8, &.{ "const device half *svhu = svhg + uint(ODIM);\n", kernels.DOWN_LANE_MID_SOURCE });
+    const b_clean = try fcCleanSource(a, b_raw);
+    return buildFusedSource(
+        a,
+        a_clamped,
+        b_clean,
+        &.{ "ig", "iu", "svhg", "suhd", "slots", "yd" },
+        &.{ "ODIM", "CLAMP_LIMIT" },
+    );
+}
+
 fn srcFzPrepSnax(a: std.mem.Allocator, _: usize) ![]const u8 {
     return buildFusedSource(
         a,
@@ -1546,6 +1602,37 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32, comptime a_pair1:
 }
 
 const FzBMode = enum { lane, one, shared_rows };
+const FzSguBMode = enum { lane, one, mr };
+
+fn srcFzSguStage(comptime is_down: bool, comptime group: u32, comptime b_mode: FzSguBMode, comptime a_pair1: bool, comptime b_pair1: bool) ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const a_body = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, a_pair1);
+            const raw_b: []const u8 = if (b_mode == .mr)
+                try rate_groups.multiRowCoopBody(a, !is_down)
+            else if (is_down)
+                (if (b_mode == .one) kernels.ONE_ROW_COOP_SOURCE else kernels.DOWN_LANE_COOP_SOURCE)
+            else
+                try rate_groups.stackedPairBody(a, b_mode == .one);
+            const b_clean = try fcCleanSource(a, raw_b);
+            const n_decl = if (!is_down and b_mode == .lane)
+                "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n"
+            else
+                "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\n";
+            const b_switched = try wrapFcRateSwitch(a, b_clean, "NHW", b_pair1, n_decl);
+            const b_io: []const []const u8 = if (is_down)
+                &.{ "x", "trellis", "slots", "y" }
+            else
+                &.{ "xg", "xu", "tg", "slots", "yg", "yu" };
+            const b_ints: []const []const u8 = if (b_mode == .mr)
+                &.{ "IDIM", "ODIM", "NHW", "ROWS", "RGROUP" }
+            else
+                &.{ "IDIM", "ODIM", "NHW", "ROWS", "SHARED_ROWS" };
+            return buildFusedSource(a, a_body, b_switched, b_io, b_ints);
+        }
+    }.f;
+}
 
 fn hdrFzStage(comptime a_pair1: bool, comptime b_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
@@ -1874,6 +1961,13 @@ const static_simd_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "SI", .kind = .io_dtype, .dtypes = &.{ .float16, .float32 } }, fcInt("ODIM"), fcInt("TOPK"), fcInt("S_DOWN_NSPLIT") },
     },
     .{
+        .name = "sushi_exl3_down_reduce_fused_gated",
+        .source_fn = srcClean(rate_groups.REDUCE_GATED_FUSED_SOURCE),
+        .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("sc", par("SC")), inSlot("s_inner", par("SI")), inSlot("s_svh", fix(.float16)), inSlot("gate", par("T")) },
+        .outputs = &.{outSlot("y", par("T"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "SI", .kind = .io_dtype, .dtypes = &.{ .float16, .float32 } }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &.{ .float32, .bfloat16 } }, fcInt("ODIM"), fcInt("TOPK"), fcInt("S_DOWN_NSPLIT") },
+    },
+    .{
         .name = "sushi_exl3_down_reduce_fused_expand",
         .source_fn = srcClean(rate_groups.REDUCE_EXPAND_SOURCE),
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("sc", fix(.float32)), inSlot("s_inner", par("SI")), inSlot("s_svh", fix(.float16)), inSlot("unit", fix(.float32)), inSlot("x1", par("XT")), inSlot("post", fix(.float32)), inSlot("comb", fix(.float32)) },
@@ -2018,9 +2112,20 @@ const gemm_ins = [_]InputSlot{
     inSlot("wnlive", fix(.uint32)),
 };
 const gemm_outs = [_]OutputSlot{outSlot("y", fix(.float16))};
+const gemm_pair_ins = [_]InputSlot{
+    inSlot("x", fix(.float16)),
+    inSlot("x2", fix(.float16)),
+    inSlot("trellis", fix(.uint16)),
+    inSlot("trellis2", fix(.uint16)),
+    inSlot("eids", fix(.uint32)),
+    inSlot("wstarts", fix(.uint32)),
+    inSlot("wnlive", fix(.uint32)),
+};
+const gemm_pair_outs = [_]OutputSlot{ outSlot("y", fix(.float16)), outSlot("y2", fix(.float16)) };
 
 const gemm_sorted_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM"), fcInt("WIN") });
-const gemm_smat_p = nhwParams(&.{ .{ .name = "WIN", .kind = .ct_int, .ints = &.{ 16, 32 } }, fcInt("IDIM"), fcInt("ODIM") });
+const gemm_smat_p = nhwParams(&.{ .{ .name = "WIN", .kind = .ct_int, .ints = &.{ 16, 24, 32 } }, fcInt("IDIM"), fcInt("ODIM") });
+const dense_simd_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM") });
 const gemv_idx_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM") });
 const down_fused_p = nhwParams(&.{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("FUNNEL") });
 const pair_gemv_p = nhwParams(&.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("FUNNEL") });
@@ -2078,8 +2183,11 @@ const coop_t2_p = nhwParams(&.{ .{ .name = "TILES", .kind = .ct_int, .ints = &.{
 const single_simd_specs =
     pairCodecSpecs("sushi_exl3_k4_gemm_sorted", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.GEMM_SORTED_SOURCE), &gemm_ins, &gemm_outs, &gemm_sorted_p) ++
     pairCodecSpecs("sushi_exl3_k4_gemm_sorted_tm", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.GEMM_SORTED_TM_SOURCE), &gemm_ins, &gemm_outs, &gemm_sorted_p) ++
+    pairCodecSpecs("sushi_exl3_k4_gemm_sorted_pair", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.GEMM_SORTED_PAIR_SOURCE), &gemm_pair_ins, &gemm_pair_outs, &gemm_sorted_p) ++
+    pairCodecSpecs("sushi_exl3_k4_gemm_sorted_pair_tm", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.GEMM_SORTED_PAIR_TM_SOURCE), &gemm_pair_ins, &gemm_pair_outs, &gemm_sorted_p) ++
     pairCodecSpecs("sushi_exl3_k4_gemm_simdmat", false, hdr_scalar_smat, hdr_pair1_smat, srcSingleClean(kernels.GEMM_SIMDMAT_SOURCE), &gemm_ins, &gemm_outs, &gemm_smat_p) ++
     pairCodecSpecs("sushi_exl3_k4_gemm_simdmat_tm", false, hdr_scalar_smat, hdr_pair1_smat, srcSingleClean(kernels.GEMM_SIMDMAT_TM_SOURCE), &gemm_ins, &gemm_outs, &gemm_smat_p) ++
+    pairCodecSpecs("sushi_exl3_trunk_dense_simd", false, hdr_scalar, hdr_pair1, srcSingleClean(trunk_gemm.DENSE_SIMD_SOURCE), &.{inSlot("trellis", fix(.uint16))}, &.{outSlot("y", fix(.float16))}, &dense_simd_p) ++
     pairCodecSpecs("sushi_exl3_k4_mul1_gemv_indexed", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.INDEXED_COOP_SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &gemv_idx_p) ++
     pairCodecSpecs("sushi_exl3_indexed_pair_coop", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.INDEXED_PAIR_COOP_SOURCE), &.{ inSlot("xg", fix(.float16)), inSlot("xu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), idxSlot("slots") }, &.{ outSlot("yg", fix(.float16)), outSlot("yu", fix(.float16)) }, &gemv_idx_p) ++
     pairCodecSpecs("sushi_exl3_k4_down_fused", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.DOWN_FUSED_SOURCE), &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &down_fused_p) ++
@@ -2576,6 +2684,56 @@ fn fzDownSpec(comptime group: u32, comptime b_mode: FzBMode, comptime a_pair1: b
     };
 }
 
+fn fzPairSguSpec(comptime group: u32, comptime b_mode: FzSguBMode, comptime a_pair1: bool, comptime b_pair1: bool) KernelSpec {
+    const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+    const m_s = switch (b_mode) {
+        .lane => "_lane",
+        .one => "_one",
+        .mr => "_mr",
+    };
+    const ab_s = (if (a_pair1) "_ap1" else "_asc") ++ (if (b_pair1) "_bp1" else "_bsc");
+    const a_p = if (group == 0)
+        &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+    else
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
+    const b_p = if (b_mode == .mr)
+        &[_]ParamSpec{ fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_NHW"), fcInt("S_ROWS"), fcInt("S_RGROUP") }
+    else
+        &[_]ParamSpec{ fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_NHW"), ign("S_ROWS"), ign("S_SHARED_ROWS") };
+    return .{
+        .name = "sushi_exl3_fz_pair" ++ g_s ++ "_sgu" ++ m_s ++ ab_s,
+        .header_fn = hdrFzStage(a_pair1, b_pair1),
+        .source_fn = srcFzSguStage(false, group, b_mode, a_pair1, b_pair1),
+        .inputs = &.{
+            inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)),
+            inSlot("s_xg", fix(.float16)), inSlot("s_xu", fix(.float16)), inSlot("s_tg", fix(.uint16)), inSlot("s_slots", fix(.uint32)),
+        },
+        .outputs = &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)), outSlot("s_yg", fix(.float16)), outSlot("s_yu", fix(.float16)) },
+        .params = a_p ++ b_p ++ &fz_grid_params,
+    };
+}
+
+fn fzDownSguMrSpec(comptime group: u32, comptime a_pair1: bool, comptime b_pair1: bool) KernelSpec {
+    const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+    const ab_s = (if (a_pair1) "_ap1" else "_asc") ++ (if (b_pair1) "_bp1" else "_bsc");
+    const a_p = if (group == 0)
+        &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+    else
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
+    const b_p = &[_]ParamSpec{ fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_NHW"), fcInt("S_ROWS"), fcInt("S_RGROUP") };
+    return .{
+        .name = "sushi_exl3_fz_down" ++ g_s ++ "_sgu_mr" ++ ab_s,
+        .header_fn = hdrFzStage(a_pair1, b_pair1),
+        .source_fn = srcFzSguStage(true, group, .mr, a_pair1, b_pair1),
+        .inputs = &.{
+            inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)),
+            inSlot("s_x", fix(.float16)), inSlot("s_trellis", fix(.uint16)), inSlot("s_slots", fix(.uint32)),
+        },
+        .outputs = &.{ outSlot("y", fix(.float16)), outSlot("s_y", fix(.float16)) },
+        .params = a_p ++ b_p ++ &fz_grid_params,
+    };
+}
+
 fn foldAffineSpec(comptime mixed: bool, comptime is_down: bool, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
     const nm = (if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_") ++
         (if (is_down) "down" else "pair") ++
@@ -2645,11 +2803,43 @@ const fz_simd_specs = blk: {
         .params = &[_]ParamSpec{ fcInt("IDIM"), fcInt("TOPK") } ++ &fz_grid_params,
     },
     .{
+        .name = "sushi_exl3_fz_prep_sgu",
+        .source_fn = srcFzPrepSgu(false),
+        .inputs = &.{
+            inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("slots", fix(.uint32)),
+            inSlot("s_x", fix(.bfloat16)), inSlot("s_suhg", fix(.float16)), inSlot("s_slots", fix(.uint32)),
+        },
+        .outputs = &.{ outSlot("prep", fix(.float16)), outSlot("s_yg", fix(.float16)), outSlot("s_yu", fix(.float16)) },
+        .params = &[_]ParamSpec{ fcInt("IDIM"), fcInt("TOPK"), fcInt("S_IDIM"), fcInt("S_TOPK") } ++ &fz_grid_params,
+    },
+    .{
+        .name = "sushi_exl3_fz_prep_sgu_lg",
+        .header_fn = if (custom.is_codegen) hdrFzPrepSguLg else null,
+        .source_fn = srcFzPrepSgu(true),
+        .inputs = &.{
+            inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("slots", fix(.uint32)),
+            inSlot("s_x", fix(.bfloat16)), inSlot("s_suhg", fix(.float16)), inSlot("s_slots", fix(.uint32)),
+            inSlot("s_lw", fix(.uint32)), inSlot("s_ls", fix(.bfloat16)), inSlot("s_lb", fix(.bfloat16)),
+        },
+        .outputs = &.{ outSlot("prep", fix(.float16)), outSlot("s_yg", fix(.float16)), outSlot("s_yu", fix(.float16)), outSlot("s_gl", fix(.bfloat16)) },
+        .params = &[_]ParamSpec{ fcInt("IDIM"), fcInt("TOPK"), fcInt("S_IDIM"), fcInt("S_TOPK"), fcInt("S_K"), fcInt("S_LGS") } ++ &fz_grid_params,
+    },
+    .{
         .name = "sushi_exl3_fz_mid",
         .source_fn = custom.codegenFn(srcFzMid),
         .inputs = &.{
             inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)),
             inSlot("s_ig", fix(.float16)), inSlot("s_iu", fix(.float16)), inSlot("s_svhg", fix(.float16)), inSlot("s_svhu", fix(.float16)), inSlot("s_suhd", fix(.float16)), inSlot("s_slots", fix(.uint32)),
+        },
+        .outputs = &.{ outSlot("prepared", fix(.float16)), outSlot("s_yd", fix(.float16)) },
+        .params = &[_]ParamSpec{ fcInt("IDIM"), fcInt("NSPLIT"), fcInt("S_ODIM"), fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
+    },
+    .{
+        .name = "sushi_exl3_fz_mid_sgu",
+        .source_fn = custom.codegenFn(srcFzMidSgu),
+        .inputs = &.{
+            inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)),
+            inSlot("s_ig", fix(.float16)), inSlot("s_iu", fix(.float16)), inSlot("s_svhg", fix(.float16)), inSlot("s_suhd", fix(.float16)), inSlot("s_slots", fix(.uint32)),
         },
         .outputs = &.{ outSlot("prepared", fix(.float16)), outSlot("s_yd", fix(.float16)) },
         .params = &[_]ParamSpec{ fcInt("IDIM"), fcInt("NSPLIT"), fcInt("S_ODIM"), fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
@@ -2679,6 +2869,20 @@ const fz_simd_specs = blk: {
     fzDownSpec(2, .shared_rows, false, false), fzDownSpec(2, .shared_rows, true, false),
     fzDownSpec(0, .one, true, true),           fzDownSpec(0, .shared_rows, true, true),
     fzDownSpec(2, .shared_rows, true, true),   fzDownSpec(0, .lane, true, true),
+    // 2b. Flash-Next prepared chain with stacked gate/up shared expert (_sgu / _sgu_mr)
+    fzPairSguSpec(0, .one, false, false),      fzPairSguSpec(0, .one, true, false),
+    fzPairSguSpec(0, .one, false, true),       fzPairSguSpec(0, .one, true, true),
+    fzPairSguSpec(0, .lane, false, false),     fzPairSguSpec(0, .lane, true, false),
+    fzPairSguSpec(0, .lane, false, true),      fzPairSguSpec(0, .lane, true, true),
+    fzPairSguSpec(0, .mr, false, false),       fzPairSguSpec(0, .mr, true, false),
+    fzPairSguSpec(0, .mr, false, true),        fzPairSguSpec(0, .mr, true, true),
+    fzPairSguSpec(2, .mr, false, false),       fzPairSguSpec(2, .mr, true, false),
+    fzPairSguSpec(2, .mr, false, true),        fzPairSguSpec(2, .mr, true, true),
+    fzDownSguMrSpec(0, false, false),          fzDownSguMrSpec(0, true, false),
+    fzDownSguMrSpec(0, false, true),           fzDownSguMrSpec(0, true, true),
+    fzDownSguMrSpec(2, false, false),          fzDownSguMrSpec(2, true, false),
+    fzDownSguMrSpec(2, false, true),           fzDownSguMrSpec(2, true, true),
+    fzDownSpec(0, .one, false, true),          fzDownSpec(0, .lane, false, true),
     // 3. Qwen4 affine folded (rg_fold & gated_fold)
     foldAffineSpec(true, false, false, false),  foldAffineSpec(true, false, false, true),
     foldAffineSpec(true, false, true, false),   foldAffineSpec(true, false, true, true),
@@ -3402,7 +3606,15 @@ fn resolveFusedFz(
     // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows][_tm]
     var rest = name["sushi_exl3_fz_".len..];
     if (std.mem.startsWith(u8, rest, "prep_")) {
-        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
+        const has_lg = std.mem.lastIndexOf(u8, rest, "_lg") != null;
+        const spec_name = if (has_lg)
+            "sushi_exl3_fz_prep_sgu_lg"
+        else if (std.mem.endsWith(u8, rest, "_sgu"))
+            "sushi_exl3_fz_prep_sgu"
+        else if (std.mem.indexOf(u8, rest, "_snax") != null)
+            "sushi_exl3_fz_prep_snax"
+        else
+            "sushi_exl3_fz_prep";
         return custom.resolveSpecs(&fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
     }
     if (std.mem.startsWith(u8, rest, "mid_")) {
@@ -3410,7 +3622,12 @@ fn resolveFusedFz(
         var lim_end = cidx + 6;
         while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
         const limit = std.fmt.parseInt(i32, rest[cidx + 6 .. lim_end], 10) catch return false;
-        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid";
+        const spec_name = if (std.mem.endsWith(u8, rest, "_sgu"))
+            "sushi_exl3_fz_mid_sgu"
+        else if (std.mem.indexOf(u8, rest, "_snax") != null)
+            "sushi_exl3_fz_mid_snax"
+        else
+            "sushi_exl3_fz_mid";
         if (!custom.resolveSpecs(&fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
@@ -3448,6 +3665,16 @@ fn resolveFusedFz(
     }
     rest = rest[bp..];
 
+    var is_mr = false;
+    if (std.mem.endsWith(u8, rest, "_mr")) {
+        is_mr = true;
+        rest = rest[0 .. rest.len - 3];
+    }
+    var is_sgu = false;
+    if (std.mem.endsWith(u8, rest, "_sgu")) {
+        is_sgu = true;
+        rest = rest[0 .. rest.len - 4];
+    }
     var tile_major = false;
     if (std.mem.endsWith(u8, rest, "_tm")) {
         tile_major = true;
@@ -3474,18 +3701,22 @@ fn resolveFusedFz(
     const b_hm = lookupSingleHashMask(b_meta, sn) orelse return false;
 
     var spec_buf: [128]u8 = undefined;
+    const eff_b_mode = if (is_mr) "mr" else b_mode;
+    const sgu_tag = if (is_sgu and !(is_down and !is_mr)) "_sgu" else "";
     const spec_name = if (group > 0)
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}_{s}_{s}_{s}", .{
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}{s}_{s}_{s}_{s}", .{
             if (is_down) "down" else "pair",
             group,
-            b_mode,
+            sgu_tag,
+            eff_b_mode,
             if (a_meta.cb == .pair1) "ap1" else "asc",
             if (b_meta.cb == .pair1) "bp1" else "bsc",
         }) catch return false
     else
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_{s}_{s}_{s}", .{
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}{s}_{s}_{s}_{s}", .{
             if (is_down) "down" else "pair",
-            b_mode,
+            sgu_tag,
+            eff_b_mode,
             if (a_meta.cb == .pair1) "ap1" else "asc",
             if (b_meta.cb == .pair1) "bp1" else "bsc",
         }) catch return false;

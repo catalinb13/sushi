@@ -117,24 +117,12 @@ const K1S_SETUP =
     \\uint hv = threadgroup_position_in_grid.x / SPLIT;
     \\uint part = threadgroup_position_in_grid.x % SPLIT;
     \\uint hk = hv / GRP;
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int R_CAP = 4;
-    \\float st[R_CAP][4];
-    \\#else
-    \\constexpr int R_CAP = R;
-    \\float st[R][4];
-    \\#endif
     \\threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
     \\threadgroup float gb[K1S_CAP][2];
     \\uint row0 = part * RB + sg * R;
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R_CAP; ++j) if (j < R) {
-    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
-    \\}
 ;
 
-const K1S_STEP_BODY =
+const K1S_PREP_BODY =
     \\  // q, k and v of every token in this chunk are independent work items: spread them over the simdgroups.
     \\  for (int item = int(sg); item < 3 * tc; item += NSG) {
     \\    const int kind = item / tc;
@@ -191,20 +179,95 @@ const K1S_STEP_BODY =
     \\    gb[lt][0] = GATE_F32 ? g_raw : float(T(g_raw));
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+;
+
+// Single-shot j-outer recurrence: keeps st[4] in scalar registers when TL <= K1S_CAP.
+const K1S_JOUTER_BODY =
+    \\  for (int j = 0; j < R; ++j) {
+    \\    uint dv = row0 + j;
+    \\    uint out_base = (hv * DV + dv) * DK + lane * 4;
+    \\    float st[4];
+    \\    for (int i = 0; i < 4; ++i) st[i] = float(state_in[out_base + i]);
+    \\    for (int lt = 0; lt < tc; ++lt) {
+    \\      const int t = lt;
+    \\      const float4 kk = *((const threadgroup float4 *)(ks[lt] + lane * 4));
+    \\      const float4 qq = *((const threadgroup float4 *)(qs[lt] + lane * 4));
+    \\      const float g = gb[lt][0], beta = gb[lt][1];
+    \\      float kv_mem = 0.0f;
+    \\      st[0] *= g; kv_mem += st[0] * kk.x;
+    \\      st[1] *= g; kv_mem += st[1] * kk.y;
+    \\      st[2] *= g; kv_mem += st[2] * kk.z;
+    \\      st[3] *= g; kv_mem += st[3] * kk.w;
+    \\      kv_mem = simd_sum(kv_mem);
+    \\      float delta = (vs[lt][dv] - kv_mem) * beta;
+    \\      float out = 0.0f;
+    \\      st[0] += kk.x * delta; out += st[0] * qq.x;
+    \\      st[1] += kk.y * delta; out += st[1] * qq.y;
+    \\      st[2] += kk.z * delta; out += st[2] * qq.z;
+    \\      st[3] += kk.w * delta; out += st[3] * qq.w;
+    \\      out = simd_sum(out);
+;
+
+const K1S_JOUTER_CAP_STORE =
+    \\      if (t + 1 < TL) {
+    \\        uint sbase = uint(t) * uint(HV * DV * DK) + out_base;
+    \\        for (int i = 0; i < 4; ++i) {
+    \\          const StT sv = static_cast<StT>(st[i]);
+    \\          state_seq[sbase + i] = sv;
+    \\          st[i] = static_cast<float>(sv);
+    \\        }
+    \\      }
+    \\    }
+    \\    for (int i = 0; i < 4; ++i) state_out[out_base + i] = static_cast<StT>(st[i]);
+    \\  }
+;
+
+const K1S_JOUTER_NOCAP_STORE =
+    \\      if (t + 1 < TL) {
+    \\        for (int i = 0; i < 4; ++i) st[i] = static_cast<float>(static_cast<StT>(st[i]));
+    \\      }
+    \\    }
+    \\    for (int i = 0; i < 4; ++i) state_out[out_base + i] = static_cast<StT>(st[i]);
+    \\  }
+;
+
+const K1S_CHUNK_SETUP =
+    \\  #ifdef SUSHI_METALLIB
+    \\  constexpr int R_CAP = 8;
+    \\  float st[R_CAP][4];
+    \\  #else
+    \\  constexpr int R_CAP = R;
+    \\  float st[R][4];
+    \\  #endif
+    \\  #pragma clang loop unroll(full)
+    \\  for (int j = 0; j < R_CAP; ++j) if (j < R) {
+    \\    uint base = (hv * DV + row0 + j) * DK + lane * 4;
+    \\    for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
+    \\  }
+;
+
+const K1S_STEP_BODY =
+    K1S_PREP_BODY ++ "\n" ++
     \\  for (int lt = 0; lt < tc; ++lt) {
     \\    const int t = t0 + lt;
-    \\    float kk[4], qq[4];
-    \\    for (int i = 0; i < 4; ++i) { kk[i] = ks[lt][lane * 4 + i]; qq[i] = qs[lt][lane * 4 + i]; }
+    \\    const float4 kk = *((const threadgroup float4 *)(ks[lt] + lane * 4));
+    \\    const float4 qq = *((const threadgroup float4 *)(qs[lt] + lane * 4));
     \\    const float g = gb[lt][0], beta = gb[lt][1];
     \\    #pragma clang loop unroll(full)
     \\    for (int j = 0; j < R_CAP; ++j) if (j < R) {
     \\      uint dv = row0 + j;
     \\      float kv_mem = 0.0f;
-    \\      for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
+    \\      st[j][0] *= g; kv_mem += st[j][0] * kk.x;
+    \\      st[j][1] *= g; kv_mem += st[j][1] * kk.y;
+    \\      st[j][2] *= g; kv_mem += st[j][2] * kk.z;
+    \\      st[j][3] *= g; kv_mem += st[j][3] * kk.w;
     \\      kv_mem = simd_sum(kv_mem);
     \\      float delta = (vs[lt][dv] - kv_mem) * beta;
     \\      float out = 0.0f;
-    \\      for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
+    \\      st[j][0] += kk.x * delta; out += st[j][0] * qq.x;
+    \\      st[j][1] += kk.y * delta; out += st[j][1] * qq.y;
+    \\      st[j][2] += kk.z * delta; out += st[j][2] * qq.z;
+    \\      st[j][3] += kk.w * delta; out += st[j][3] * qq.w;
     \\      out = simd_sum(out);
 ;
 
@@ -244,30 +307,32 @@ const K1S_NOCAP_STORE =
     \\  }
 ;
 
-fn k1sSeqSource(comptime inner_tail: []const u8) [:0]const u8 {
+fn k1sSeqSource(comptime jouter_tail: []const u8, comptime chunk_tail: []const u8) [:0]const u8 {
     return K1S_SEQ_CAP ++ "\n" ++ K1S_SETUP ++ "\n" ++
         \\if (TL <= K1S_CAP) {
         \\  const int t0 = 0;
         \\  const int tc = TL;
-    ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
+    ++ "\n" ++ K1S_PREP_BODY ++ "\n" ++ K1S_JOUTER_BODY ++ "\n" ++
         \\      if (lane == 0) y[(t * HV + hv) * DV + dv] = static_cast<T>(out);
-    ++ "\n" ++ inner_tail ++ "\n" ++
+    ++ "\n" ++ jouter_tail ++ "\n" ++
         \\} else {
+    ++ "\n" ++ K1S_CHUNK_SETUP ++ "\n" ++
         \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
         \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    const int tc = metal::min(K1S_CAP, TL - t0);
     ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
         \\      if (lane == 0) y[(t * HV + hv) * DV + dv] = static_cast<T>(out);
-    ++ "\n" ++ inner_tail ++ "\n" ++
+    ++ "\n" ++ chunk_tail ++ "\n" ++
         \\  }
+    ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++
         \\}
-    ++ "\n" ++ K1S_STATE_STORE;
+    ;
 }
 
-pub const K1S_SOURCE = k1sSeqSource(K1S_CAP_STORE);
+pub const K1S_SOURCE = k1sSeqSource(K1S_JOUTER_CAP_STORE, K1S_CAP_STORE);
 
 // The same recurrence with no per-step state buffer: each step still rounds the carried state to its stored width.
-pub const K1S_NOCAP_SOURCE = k1sSeqSource(K1S_NOCAP_STORE);
+pub const K1S_NOCAP_SOURCE = k1sSeqSource(K1S_JOUTER_NOCAP_STORE, K1S_NOCAP_STORE);
 
 const K1S_FOLD_CONV_IN =
     \\  if (sg < 3 && (sg == 2 || hv % GRP == 0)) {
@@ -308,10 +373,11 @@ pub const K1S_FOLD_SOURCE =
     \\if (TL <= K1S_CAP) {
     \\  const int t0 = 0;
     \\  const int tc = TL;
-++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
+++ "\n" ++ K1S_PREP_BODY ++ "\n" ++ K1S_JOUTER_BODY ++ "\n" ++
     \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
-++ "\n" ++ K1S_CAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
+++ "\n" ++ K1S_JOUTER_CAP_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
     \\} else {
+++ "\n" ++ K1S_CHUNK_SETUP ++ "\n" ++
     \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
     \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    const int tc = metal::min(K1S_CAP, TL - t0);
@@ -604,8 +670,9 @@ pub const Fold = struct {
 };
 
 
-const FOLD_NT: c_int = 1024;
+const FOLD_NT: c_int = 512;
 pub var fold_nt_override: ?c_int = null;
+var fold_nt_auto: c_int = FOLD_NT;
 var fold_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var fold_cfgs: [MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
 var fold_ok: [MAX_SEQ + 1]?bool = @splat(null);
@@ -654,7 +721,7 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         fold_kernel = k;
     }
-    const key = FoldKey{ .g = g, .swish = swish, .nt = fold_nt_override orelse FOLD_NT, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
+    var key = FoldKey{ .g = g, .swish = swish, .nt = fold_nt_override orelse fold_nt_auto, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
     if (fold_key == null or !std.meta.eql(fold_key.?, key)) {
         for (&fold_cfgs) |*slot| if (slot.*) |cfg| {
             _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -670,30 +737,45 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
     // Probe with independent zeros: evaluating real inputs here could read a PLE
     // leaf before the caller fills it, or synchronize a still-lazy draft chain.
     if (fold_ok[idx] == null) {
-        if (mlx.errorPending()) return error.MlxError;
-        var dummy: [ins.len]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (dummy) |a| { if (a.ctx != null) _ = mlx.mlx_array_free(a); };
-        for (ins, 0..) |a, i| {
-            dummy[i] = mlx.mlx_array_new();
-            const shape = mlx.getShape(a);
-            try mlx.check(mlx.mlx_zeros(&dummy[i], shape.ptr, shape.len, mlx.mlx_array_dtype(a), s));
+        while (true) {
+            if (mlx.errorPending()) return error.MlxError;
+            var dummy: [ins.len]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (dummy) |a| { if (a.ctx != null) _ = mlx.mlx_array_free(a); };
+            for (ins, 0..) |a, i| {
+                dummy[i] = mlx.mlx_array_new();
+                const shape = mlx.getShape(a);
+                try mlx.check(mlx.mlx_zeros(&dummy[i], shape.ptr, shape.len, mlx.mlx_array_dtype(a), s));
+            }
+            _ = mlx.mlx_array_free(dummy[12]);
+            dummy[12] = try mlx.newFloat(1e-6);
+            const pv = mlx.mlx_vector_array_new_data(&dummy, dummy.len);
+            defer _ = mlx.mlx_vector_array_free(pv);
+            var po = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(po);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&po, fold_kernel.?, pv, fold_cfgs[idx].?, s));
+            const rc = mlx.mlx_eval(po);
+            if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
+                if (fold_nt_override == null and key.nt > 256 and t_len <= 8) {
+                    fold_nt_auto = 256;
+                    key.nt = 256;
+                    for (&fold_cfgs) |*slot| if (slot.*) |cfg| {
+                        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+                        slot.* = null;
+                    };
+                    fold_key = key;
+                    fold_ok = @splat(null);
+                    fold_cfgs[idx] = try buildFoldConfig(key, t_len);
+                    continue;
+                }
+                fold_ok[idx] = false;
+                log.info("[gdn-fold] declined at S={d}: pipeline threadgroup limit below {d}\n", .{ t_len, key.nt });
+                return null;
+            }
+            try mlx.check(rc);
+            if (mlx.errorPending()) return error.MlxError;
+            fold_ok[idx] = true;
+            break;
         }
-        _ = mlx.mlx_array_free(dummy[12]);
-        dummy[12] = try mlx.newFloat(1e-6);
-        const pv = mlx.mlx_vector_array_new_data(&dummy, dummy.len);
-        defer _ = mlx.mlx_vector_array_free(pv);
-        var po = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(po);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&po, fold_kernel.?, pv, fold_cfgs[idx].?, s));
-        const rc = mlx.mlx_eval(po);
-        if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
-            fold_ok[idx] = false;
-            log.info("[gdn-fold] declined at S={d}: pipeline threadgroup limit below {d}\n", .{ t_len, key.nt });
-            return null;
-        }
-        try mlx.check(rc);
-        if (mlx.errorPending()) return error.MlxError;
-        fold_ok[idx] = true;
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);

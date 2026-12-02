@@ -28,6 +28,12 @@ pub fn parseTopP(text: []const u8) ?f32 {
     return if (std.math.isFinite(v) and v > 0 and v <= 1) v else null;
 }
 
+/// `--min-p`: 0 (off) through 1 inclusive.
+pub fn parseMinP(text: []const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, text) catch return null;
+    return if (std.math.isFinite(v) and v >= 0 and v <= 1) v else null;
+}
+
 test "flag value: a flag does not take the next flag as its value" {
     const t = std.testing;
     try t.expect(follows(&.{ "--api-key", "k" }, 0));

@@ -2693,8 +2693,21 @@ pub fn handleChatCompletions(
     var enable_thinking = thinking.enable;
     if (!try request_policy.checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, false)) return;
     // Reasoning budget (max tokens in <think> block, -1 = unlimited).
-    const reasoning_budget: i32 = thinking.budget;
-    const template_effort = thinking.template;
+    var reasoning_budget: i32 = thinking.budget;
+    var template_effort: ?[]const u8 = thinking.template;
+    // `--tools-think-cap`: a tool-carrying request's thinking clamps at the cap word's decode budget. The
+    // template's `tools_reasoning_effort` asks for brief thinking on these turns but cannot enforce it, so this
+    // is the ceiling that holds: the render's effort word AND the in-stream bound both take the cap.
+    if (has_tools) if (server_state.server_config.tools_think_cap) |cap_word| {
+        if (enable_thinking) {
+            const cap_budget = request_policy.toolThinkCapBudget(cap_word, if (served_arms) |*a| a.slice() else null);
+            if (cap_budget >= 0 and (reasoning_budget < 0 or reasoning_budget > cap_budget)) {
+                log.info("[tools] thinking capped at {s} ({d} tokens, --tools-think-cap)\n", .{ cap_word, cap_budget });
+                reasoning_budget = cap_budget;
+                template_effort = cap_word;
+            }
+        }
+    };
 
     // Wave 1.A: per-request KV-quant override. When unset, falls back to the
     // process-level --kv-quant default carried on the scheduler. Cross-scheme
@@ -2798,7 +2811,7 @@ pub fn handleChatCompletions(
     const tokenize_ns = tokenize_sw.read();
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
-    log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) \n", .{ messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count });
+    log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, min_p={d:.2}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) \n", .{ messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, request_policy.samplingMinP(req.minP()), is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count });
     log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
 
     // Every message's media, placed and encoded; the slot takes the
@@ -2847,7 +2860,7 @@ pub fn handleChatCompletions(
         .temperature = temperature,
         .top_p = top_p,
         .top_k = top_k,
-        .min_p = req.minP(),
+        .min_p = request_policy.samplingMinP(req.minP()),
         .repeat_penalty = repeat_penalty,
         .presence_penalty = presence_penalty,
         .frequency_penalty = frequency_penalty,

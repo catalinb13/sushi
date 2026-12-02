@@ -58,7 +58,12 @@ fn gdnDecodeRecurFilter(targs: []const custom.RuntimeTarg) bool {
 fn gdnDecodeSeqFilter(targs: []const custom.RuntimeTarg) bool {
     if (!gdnDecodeRecurFilter(targs)) return false;
     const tl = findIntTarg(targs, "TL") orelse return false;
-    return tl >= 1;
+    if (tl < 1) return false;
+    const split = findIntTarg(targs, "SPLIT") orelse return false;
+    const nt = findIntTarg(targs, "NT") orelse return false;
+    const cap = findIntTarg(targs, "CAP") orelse 9;
+    // Chunked carry loop uses R_CAP = 8 rows per simdgroup (requires NT >= 512 when SPLIT == 1).
+    return tl <= cap or split != 1 or nt >= 512;
 }
 
 fn qsaRatioFilter(targs: []const custom.RuntimeTarg) bool {
@@ -271,7 +276,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "DK", .kind = .ct_int, .ints = &.{128} },
             .{ .name = "DV", .kind = .ct_int, .ints = &.{128} },
             .{ .name = "C", .kind = .fc_int },
-            .{ .name = "NT", .kind = .fc_int, .ints = &.{ 1024, 2048 } },
+            .{ .name = "NT", .kind = .fc_int, .ints = &.{ 256, 512, 1024, 2048 } },
             .{ .name = "SPLIT", .kind = .ct_int, .ints = &.{1} },
             .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 2, 4, 9 } },
             .{ .name = "TL", .kind = .fc_int },

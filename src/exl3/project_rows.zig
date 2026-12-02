@@ -207,13 +207,6 @@ fn rowsKLoop() []const u8 {
             \\      }
             \\    }
             \\    for (uint u = 0u; u < 2u; u++) {
-            \\      float2 wd[2][4];
-            \\      for (uint o = 0u; o < 2u; o++) {
-            \\        for (uint p = 0u; p < 4u; p++) {
-            \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
-            \\          wd[o][p] = exl3_decode2(cw);
-            \\        }
-            \\      }
             \\
         ;
         var r0: usize = 0;
@@ -221,12 +214,29 @@ fn rowsKLoop() []const u8 {
             s = s ++ std.fmt.comptimePrint(
                 \\      if constexpr (uint(ROWS) > {0d}u) {{
                 \\        constexpr uint RN = uint(ROWS) - {0d}u < {1d}u ? uint(ROWS) - {0d}u : {1d}u;
-                \\        for (uint r = 0u; r < RN; r++) {{
-                \\          const float4 xr = float4(*((const threadgroup half4 *)(pp + ({0d}u + r) * uint(CHUNK) + u * uint(KPH) * TILE)));
+                \\        if constexpr (uint(ROWS) == 1u) {{
+                \\          const float4 xr = float4(*((const threadgroup half4 *)(pp + u * uint(KPH) * TILE)));
                 \\          for (uint o = 0u; o < 2u; o++) {{
                 \\            for (uint p = 0u; p < 4u; p++) {{
+                \\              const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+                \\              const float2 w2 = exl3_decode2(cw);
                 \\              const float2 i2 = (p & 1u) != 0u ? xr.zw : xr.xy;
-                \\              acc[{0d}u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[{0d}u + r][o][p >> 1u]));
+                \\              acc[0][o][p >> 1u] = fma(i2.y, w2.y, fma(i2.x, w2.x, acc[0][o][p >> 1u]));
+                \\            }}
+                \\          }}
+                \\        }} else {{
+                \\          half4 xr[RN];
+                \\          for (uint r = 0u; r < RN; r++) {{
+                \\            xr[r] = *((const threadgroup half4 *)(pp + ({0d}u + r) * uint(CHUNK) + u * uint(KPH) * TILE));
+                \\          }}
+                \\          for (uint o = 0u; o < 2u; o++) {{
+                \\            for (uint p = 0u; p < 4u; p++) {{
+                \\              const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+                \\              const float2 w2 = exl3_decode2(cw);
+                \\              for (uint r = 0u; r < RN; r++) {{
+                \\                const half2 i2 = (p & 1u) != 0u ? xr[r].zw : xr[r].xy;
+                \\                acc[{0d}u + r][o][p >> 1u] = fma(float(i2.y), w2.y, fma(float(i2.x), w2.x, acc[{0d}u + r][o][p >> 1u]));
+                \\              }}
                 \\            }}
                 \\          }}
                 \\        }}
