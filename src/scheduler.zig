@@ -5480,6 +5480,21 @@ fn joinedTickRows(sch: *Scheduler, active: []*Slot, live: []*Slot, width_min: us
 /// tick (skipping would advance nothing, so a group that never becomes ready would spin). Decided
 /// before `batchedTickRows` so a slot's pending token is stop-checked on exactly one path.
 fn serialFallback(sch: *Scheduler, xfm: *const Trunk, active: []*Slot, comptime serial: anytype) !bool {
+    // An arch that declines the joined arm (a looped pack runs the extra core pass with its own state and LoRA) decodes
+    // its rows serially this tick; the single-row forward is the only one that runs the whole visit plan.
+    {
+        var ctxs_buf: [sched_policy.MAX_BATCH_GROUP]*ForwardCtx = undefined;
+        var n: usize = 0;
+        for (active) |s| {
+            const gen = if (s.legacy_gen) |*g| g else continue;
+            ctxs_buf[n] = &gen.ctx;
+            n += 1;
+        }
+        if (n == active.len and sched.batchArm(@constCast(xfm), ctxs_buf[0..n]) == null) {
+            for (active) |s| try serial(sch, s);
+            return true;
+        }
+    }
     const all_ready = for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
         if (!sched.readyToBatch(xfm, &gen.ctx)) break false;

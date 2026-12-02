@@ -2862,7 +2862,7 @@ pub const Generator = struct {
         if (!mtp_plan.endPointStands(self.spec_round_end, self.ctx.moe_seq_offset.*, pos)) return .serial_finish;
         if (self.thoughtStateInGroup()) return .grouped;
         const a = self.ssm_checkpoint_alloc orelse return .failed;
-        const entries = self.ctx.ssm_entries orelse return .failed;
+        const entries = self.ctx.ssm_entries_all orelse self.ctx.ssm_entries orelse return .failed;
         self.completeMtpHistory(pos, head_token);
         var cp = trunk.handOverSsmCheckpoint(a, entries, pos, self.xfm.s) catch |err| {
             log.warn("[prefix] decode-end restore point at {d} not taken: {s}\n", .{ pos, @errorName(err) });
