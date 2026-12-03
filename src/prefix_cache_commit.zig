@@ -1680,12 +1680,12 @@ pub fn keepNewestCheckpoints(self: *HotPrefixCache, list: *?[]SSMCheckpoint, tex
     const newest: usize = CHECKPOINT_HOT_KEPT;
     var n_keep: usize = 0;
     for (cps, 0..) |*cp, i| {
-        if (cps.len - i <= newest or cp.pos > text_len) n_keep += 1;
+        if (i == 0 or cps.len - i <= newest or cp.pos > text_len) n_keep += 1;
     }
     if (n_keep == cps.len) return;
     var at: usize = 0;
     for (cps, 0..) |*cp, i| {
-        if (cps.len - i <= newest or cp.pos > text_len) {
+        if (i == 0 or cps.len - i <= newest or cp.pos > text_len) {
             cps[at] = cp.*;
             at += 1;
         } else {
