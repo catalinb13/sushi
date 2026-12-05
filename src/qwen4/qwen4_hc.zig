@@ -685,7 +685,18 @@ pub const HC_FUSED_N_SOURCE =
     \\  int k = base + int(tid) + 256 * i;
     \\  T v = T(float(T(xv[i] * rsh)) * float(nw[k]));
     \\  xn[k] = v;
-    \\  if (INJ) { for (int c = 0; c < HC; ++c) ip[c] += float(v) * float(iw[(size_t)k * (size_t)HC + (size_t)c]); }
+    \\  if (INJ) {
+    \\    if (HC == 4) {
+    \\      const float vf = float(v);
+    \\      const ushort4 iwv = *((const device ushort4 *)(iw + (size_t)k * 4u));
+    \\      ip[0] += vf * float(as_type<T>(iwv.x));
+    \\      ip[1] += vf * float(as_type<T>(iwv.y));
+    \\      ip[2] += vf * float(as_type<T>(iwv.z));
+    \\      ip[3] += vf * float(as_type<T>(iwv.w));
+    \\    } else {
+    \\      for (int c = 0; c < HC; ++c) ip[c] += float(v) * float(iw[(size_t)k * (size_t)HC + (size_t)c]);
+    \\    }
+    \\  }
     \\}
     \\if (INJ) {
     \\  for (int c = 0; c < HC; ++c) { float pa = simd_sum(ip[c]); if (lane == 0) tgi[sg * HC + c] = pa; }
@@ -743,12 +754,24 @@ pub const HC_FUSED_D_SOURCE =
     \\    for (int ki = 0; ki < VPW; ki += 4) {
     \\      int k = k_base + ki;
     \\      uint32_t q = pw[i] >> (ki * BITS);
+    \\      const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\      const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\      const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\      const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
     \\      for (int r = 0; r < ROWS; ++r) {
     \\        const device T* xn = xn_in + (size_t)min(row0 + uint(r), uint(NROWS - 1)) * (size_t)K;
-    \\        a0[r] += float(xn[k + 0]) * (float((q >> (0 * BITS)) & mask) * sj + bj);
-    \\        a1[r] += float(xn[k + 1]) * (float((q >> (1 * BITS)) & mask) * sj + bj);
-    \\        a2[r] += float(xn[k + 2]) * (float((q >> (2 * BITS)) & mask) * sj + bj);
-    \\        a3[r] += float(xn[k + 3]) * (float((q >> (3 * BITS)) & mask) * sj + bj);
+    \\        if ((K & 3) == 0 && (VPW & 3) == 0) {
+    \\          const ushort4 xv = *((const device ushort4 *)(xn + k));
+    \\          a0[r] += float(as_type<T>(xv.x)) * w0;
+    \\          a1[r] += float(as_type<T>(xv.y)) * w1;
+    \\          a2[r] += float(as_type<T>(xv.z)) * w2;
+    \\          a3[r] += float(as_type<T>(xv.w)) * w3;
+    \\        } else {
+    \\          a0[r] += float(xn[k + 0]) * w0;
+    \\          a1[r] += float(xn[k + 1]) * w1;
+    \\          a2[r] += float(xn[k + 2]) * w2;
+    \\          a3[r] += float(xn[k + 3]) * w3;
+    \\        }
     \\      }
     \\    }
     \\  }
@@ -814,12 +837,24 @@ pub const HC_FUSED_U_SOURCE =
     \\      for (int ki = 0; ki < VPW; ki += 4) {
     \\        int k = k_base + ki;
     \\        uint32_t q = pw >> (ki * BITS);
+    \\        const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\        const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\        const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\        const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
     \\        for (int r = 0; r < ROWS; ++r) {
     \\          const device T* act = act_in + (size_t)min(row0 + uint(r), uint(NROWS - 1)) * (size_t)R;
-    \\          a0[r] += float(act[k + 0]) * (float((q >> (0 * BITS)) & mask) * sj + bj);
-    \\          a1[r] += float(act[k + 1]) * (float((q >> (1 * BITS)) & mask) * sj + bj);
-    \\          a2[r] += float(act[k + 2]) * (float((q >> (2 * BITS)) & mask) * sj + bj);
-    \\          a3[r] += float(act[k + 3]) * (float((q >> (3 * BITS)) & mask) * sj + bj);
+    \\          if ((R & 3) == 0 && (VPW & 3) == 0) {
+    \\            const ushort4 xv = *((const device ushort4 *)(act + k));
+    \\            a0[r] += float(as_type<T>(xv.x)) * w0;
+    \\            a1[r] += float(as_type<T>(xv.y)) * w1;
+    \\            a2[r] += float(as_type<T>(xv.z)) * w2;
+    \\            a3[r] += float(as_type<T>(xv.w)) * w3;
+    \\          } else {
+    \\            a0[r] += float(act[k + 0]) * w0;
+    \\            a1[r] += float(act[k + 1]) * w1;
+    \\            a2[r] += float(act[k + 2]) * w2;
+    \\            a3[r] += float(act[k + 3]) * w3;
+    \\          }
     \\        }
     \\      }
     \\    }

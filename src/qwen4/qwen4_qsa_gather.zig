@@ -94,6 +94,8 @@ pub fn qsaGatherEnabled() bool {
 /// 64-row tile, the gather reads 2051 rows per token unshared (ladder: 8k
 /// -3%, 16k +4%, 32k +19%, 64k +42%).
 pub const QSA_GATHER_MIN_KV_DEFAULT: c_int = 8192;
+/// Non-NAX prefill crossover: mask wins at kv <= 4096, gather wins past it.
+pub const QSA_GATHER_MIN_KV_PREFILL_SIMD: c_int = 4096;
 pub var qsa_gather_min_kv_override: ?c_int = null;
 
 pub fn qsaGatherMinKv() c_int {
@@ -104,7 +106,10 @@ pub const QSA_GATHER_MIN_KV_NAX: c_int = 2052;
 
 pub fn qsaPrefillGatherMinKvFrom(seq_len: c_int, nax_serves: bool, override: ?c_int) c_int {
     if (override) |v| return v;
-    return if (seq_len >= FUSED256_MIN_Q_LEN and nax_serves) QSA_GATHER_MIN_KV_NAX else QSA_GATHER_MIN_KV_DEFAULT;
+    if (seq_len >= FUSED256_MIN_Q_LEN) {
+        return if (nax_serves) QSA_GATHER_MIN_KV_NAX else QSA_GATHER_MIN_KV_PREFILL_SIMD;
+    }
+    return QSA_GATHER_MIN_KV_DEFAULT;
 }
 
 
@@ -208,15 +213,14 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\const int row = tm + sm;
     \\const bool row_ok = row < gqa;
     \\
-    \\float2 Qfrag[BD / 8];
+    \\vec<T, 2> Qfrag[BD / 8];
     \\if (row_ok) {
     \\  const device T* Qrow = q + bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2];
     \\  for (int dd = 0; dd < BD / 8; ++dd) {
-    \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
+    \\    Qfrag[dd] = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
     \\  }
     \\} else {
-    \\  for (int dd = 0; dd < BD / 8; ++dd) Qfrag[dd] = float2(0.0f);
+    \\  for (int dd = 0; dd < BD / 8; ++dd) Qfrag[dd] = vec<T, 2>(T(0.0f));
     \\}
     \\float2 Ofrag[BD / 8];
     \\for (int i = 0; i < BD / 8; ++i) Ofrag[i] = float2(0.0f);
@@ -248,7 +252,7 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\  float2 Sfrag[KT];
     \\  for (int i = 0; i < KT; ++i) Sfrag[i] = float2(0.0f);
     \\  for (int dd = 0; dd < BD / 8; ++dd) {
-    \\    const float2 qf = Qfrag[dd];
+    \\    const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
     \\    const int kbase = Ks_off + dd * 8 * LDK;
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
@@ -1155,8 +1159,8 @@ test "qsa prefill floor: NAX serving, widths, unavailable hardware and explicit 
     for ([_]c_int{ 1, 2, 4, 15 }) |width| {
         try expect(@as(c_int, 8192), qsaPrefillGatherMinKvFrom(width, true, null));
     }
-    try expect(@as(c_int, 8192), qsaPrefillGatherMinKvFrom(16, false, null));
-    try expect(@as(c_int, 4096), qsaPrefillGatherMinKvFrom(16, true, 4096));
+    try expect(@as(c_int, 4096), qsaPrefillGatherMinKvFrom(16, false, null));
+    try expect(@as(c_int, 8192), qsaPrefillGatherMinKvFrom(16, true, 8192));
 }
 
 test "qsaNaxEnabledFrom: on by default, SUSHI_QSA_NAX=0 restores the stock gather" {

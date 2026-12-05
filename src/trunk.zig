@@ -4175,11 +4175,12 @@ pub const Trunk = struct {
 
         // Top-K + softmax/renormalize as a single fused kernel (when compiled).
         // expert_bias bound: sigmoid+bias selection instead of softmax.
-        // At one decode row the shared-expert gate's logit rides the softmax router kernel.
+        // At decode and verify widths (1..16 rows) the shared-expert gate's logit rides the softmax router kernel.
         const gate_fold: ?RouterGate = blk: {
             if (routing_override != null or router_override != null or stream_ctx != null or skip_shared) break :blk null;
             if (mw.expert_bias != null or mw.shared_gate_vec.ctx == null or arch_kernels.moeStandin().moe_shared or arch_kernels.moeStandin().moe_router) break :blk null;
-            if (mlx.mlx_array_size(expert_x) != mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+            const xs = mlx.getShape(expert_x);
+            if (xs.len != 3 or xs[0] < 1 or xs[1] < 1 or xs[0] * xs[1] > 16 or @as(usize, @intCast(xs[2])) != mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
             break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
         };
         const routed: MoeRouting = if (routing_override) |given| blk: {
@@ -5201,6 +5202,7 @@ pub fn ropeAngleRows(
     try mlx.check(mlx.mlx_reshape(&flat, scaled, &flat_shape, 1, s));
     return flat;
 }
+
 
 // ── Fused QK-norm+RoPE, hd-256 (mlxfast-challenge qwen35_attention_qk_rms_rope port) ──
 //

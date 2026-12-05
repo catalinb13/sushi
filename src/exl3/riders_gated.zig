@@ -85,7 +85,7 @@ const GATE_UP_OPEN: [:0]const u8 =
     \\
 ;
 
-const LOGIT_CALC: [:0]const u8 =
+pub const LOGIT_CALC: [:0]const u8 =
     \\float result[1] = {0.0f};
     \\qmv_rows<K, LGS, 0, 1>((const device uint8_t*)lw, ls, lb, xr, lane, result);
     \\const float v = simd_sum(result[0]);
@@ -154,7 +154,7 @@ fn isBf16(a: mlx.mlx_array) bool {
 }
 
 /// The group size of an affine8 bank `[n, k / 4]` U32 with `[n, k / group]` bf16 scales and biases, or null.
-fn affineGroup(a: Affine, k: c_int, n: c_int) ?c_int {
+pub fn affineGroup(a: Affine, k: c_int, n: c_int) ?c_int {
     if (a.weight.ctx == null or mlx.mlx_array_dtype(a.weight) != .uint32 or !isBf16(a.scales) or !isBf16(a.biases)) return null;
     const w = mlx.getShape(a.weight);
     const sc = mlx.getShape(a.scales);

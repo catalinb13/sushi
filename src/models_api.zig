@@ -422,11 +422,12 @@ pub fn renderModelEntry(
         defer allocator.free(gen_top_p_str);
         const gen_top_k_str = try optSamplingRecJson(allocator, u32, config.gen_top_k);
         defer allocator.free(gen_top_k_str);
-        const defaults_str = try std.fmt.allocPrint(allocator, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d}", .{
+        const defaults_str = try std.fmt.allocPrint(allocator, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d},\"default_min_p\":{d}", .{
             request_policy.filledMaxTokens(config),
             request_policy.samplingTemperature(config, null),
             request_policy.samplingTopP(config, null),
             request_policy.samplingTopK(config, null),
+            request_policy.samplingMinP(null),
         });
         defer allocator.free(defaults_str);
         const pack_revision_str = try packRevisionJson(allocator, config);

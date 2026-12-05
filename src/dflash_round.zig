@@ -295,12 +295,19 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             accepted += 1;
         }
     } else {
-        const argmax_data = try verify_argmax.ids(1 + m);
-        var k: u32 = 0;
-        while (k < m) : (k += 1) {
-            if (@as(u32, @intCast(argmax_data[k])) != drafts[k]) break;
-            accepted += 1;
-        }
+        const argmax_i32 = try verify_argmax.ids(1 + m);
+        // The linear prefix is the degenerate tree: same rule, same accept.
+        var pbuf: [17]u32 = undefined;
+        var tbuf: [17]u32 = undefined;
+        var dbuf: [17]u32 = undefined;
+        var abuf: [17]u32 = undefined;
+        const tree_nodes: usize = @as(usize, m) + 1;
+        if (tree_nodes > pbuf.len) return error.SpecRowsTooWide;
+        for (0..tree_nodes) |i| abuf[i] = @intCast(argmax_i32[i]);
+        const accept_tree = dflash_mod.linearTree(&pbuf, &tbuf, &dbuf, drafts);
+        var accepted_path = try dflash_mod.acceptTree(allocator, accept_tree, abuf[0..tree_nodes]);
+        defer accepted_path.deinit(allocator);
+        accepted = @intCast(accepted_path.tokens.len);
     }
 
     self.dflash_drafts_verified += m;

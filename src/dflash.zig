@@ -1145,6 +1145,8 @@ fn projectHeads(
     return roped;
 }
 
+
+
 /// Additive attention bias `[1, 1, q_len, kv_len]` for one assistant layer,
 /// or null when nothing is masked. KV layout: context at absolute positions
 /// `[base_pos, base_pos + ctx_len)` followed by the block at
@@ -1225,16 +1227,202 @@ fn buildBlockMask(
     return bias_4d;
 }
 
+// ── DFlash tree verify: the ancestor walk and its additive mask ──
+
+/// A DFlash draft tree: node 0 is the anchor token (already committed and in
+/// the KV cache, never verified); every other node is a candidate whose parent
+/// has a smaller index. The linear block the drafter drafts today is the
+/// degenerate tree where each node's parent is the one before it.
+pub const DraftTree = struct {
+    /// `parents[i]` is the node index of `i`'s parent; `parents[0] == 0`.
+    parents: []const u32,
+    /// `tokens[i]` is the token id proposed at node `i`; `tokens[0]` is the anchor.
+    tokens: []const u32,
+    /// `depths[i]` is `i`'s distance from the anchor (a root child is 1).
+    depths: []const u32,
+
+    pub fn nodes(self: DraftTree) u32 {
+        return @intCast(self.tokens.len);
+    }
+
+    /// The rows a verify forward runs: every node but the anchor.
+    pub fn candidates(self: DraftTree) u32 {
+        return self.nodes() - 1;
+    }
+
+    /// Whether verify row `i` (a 1-based node index) may attend node `j`.
+    /// True for `j == i` and for every ancestor of `i`.
+    pub fn attends(self: DraftTree, i: u32, j: u32) bool {
+        var k = i;
+        while (true) {
+            if (k == j) return true;
+            const p = self.parents[k];
+            if (p == k) return false;
+            k = p;
+        }
+    }
+
+    /// The length of the path from the anchor through `i`.
+    pub fn pathLen(self: DraftTree, i: u32) u32 {
+        return self.depths[i];
+    }
+};
+
+
+test "dflash: a linear draft tree is the causal chain the block mask already encodes" {
+    const t = std.testing;
+    const parents = [_]u32{ 0, 0, 1, 2, 3 };
+    const tokens = [_]u32{ 7, 11, 12, 13, 14 };
+    const depths = [_]u32{ 0, 1, 2, 3, 4 };
+    const tree = DraftTree{ .parents = &parents, .tokens = &tokens, .depths = &depths };
+    try t.expectEqual(@as(u32, 4), tree.candidates());
+    for (1..5) |i| {
+        for (0..5) |j| try t.expectEqual(j <= i, tree.attends(@intCast(i), @intCast(j)));
+    }
+}
+
+test "dflash: a branching draft tree keeps each branch out of its sibling" {
+    const t = std.testing;
+    // anchor 0 -> two root children (1, 2); node 3 and 4 are children of 1.
+    const parents = [_]u32{ 0, 0, 0, 1, 1 };
+    const tokens = [_]u32{ 7, 11, 21, 12, 13 };
+    const depths = [_]u32{ 0, 1, 1, 2, 2 };
+    const tree = DraftTree{ .parents = &parents, .tokens = &tokens, .depths = &depths };
+    try t.expect(tree.attends(3, 1)); // its parent
+    try t.expect(tree.attends(3, 0)); // the anchor
+    try t.expect(!tree.attends(3, 2)); // its uncle
+    try t.expect(!tree.attends(3, 4)); // its sibling
+    try t.expect(tree.attends(2, 0));
+    try t.expect(!tree.attends(2, 1));
+}
+
+
+/// The degenerate tree of a linear draft block: node 0 is the anchor, node
+/// `i+1` is the `i`-th draft and the child of the one before it. `parents`,
+/// `tokens` and `depths` must hold `drafts.len + 1` entries each.
+pub fn linearTree(parents: []u32, tokens: []u32, depths: []u32, drafts: []const u32) DraftTree {
+    const n = drafts.len + 1;
+    parents[0] = 0;
+    tokens[0] = 0;
+    depths[0] = 0;
+    for (drafts, 0..) |d, i| {
+        const node = i + 1;
+        parents[node] = if (i == 0) 0 else @intCast(i);
+        tokens[node] = d;
+        depths[node] = @intCast(i + 1);
+    }
+    return .{ .parents = parents[0..n], .tokens = tokens[0..n], .depths = depths[0..n] };
+}
+
+test "dflash: a linear tree accepts exactly the prefix the linear loop accepted" {
+    const t = std.testing;
+    const a = std.testing.allocator;
+    const drafts = [_]u32{ 11, 12, 13 };
+    var pbuf: [4]u32 = undefined;
+    var tbuf: [4]u32 = undefined;
+    var dbuf: [4]u32 = undefined;
+    const tree = linearTree(&pbuf, &tbuf, &dbuf, &drafts);
+    try t.expectEqual(@as(u32, 4), tree.nodes());
+    try t.expectEqual(@as(u32, 3), tree.candidates());
+    // The trunk agrees with the first two drafts, then diverges.
+    const argmax = [_]u32{ 11, 12, 99, 99 };
+    var acc = try acceptTree(a, tree, &argmax);
+    defer acc.deinit(a);
+    try t.expectEqualSlices(u32, &[_]u32{ 11, 12 }, acc.tokens);
+    try t.expectEqualSlices(u32, &[_]u32{ 1, 2 }, acc.nodes);
+}
+
 // ── DFlash2 grouped dynamic causal conv (forward) ──
 
-/// The reference's `_grouped_dynamic_convolve`, transcribed verbatim:
-/// `out_t = Σ_tap (base[tap] + dyn_t[tap]) ⊙ x_{t-tap}`, with positions
-/// before the block start reading ZERO — the block is self-contained, so the
-/// anchor's predecessor tap is the reference's zero pad, never the previous
-/// block. `base` is per-CHANNEL `[ksize, H]`; `dynamic` is per-GROUP
-/// `[1, L, ksize, groups]`, each coefficient broadcasting over `group_size`
-/// channels. Two separate multiply-adds per tap keep the reference's bf16
-/// rounding order.
+/// What a tree verify round commits: the path the trunk agreed with, from the
+/// anchor. `nodes` is the KV rows that survive (the anchor is row 0 and is
+/// never part of `tokens`).
+pub const TreeAccept = struct {
+    tokens: []u32,
+    nodes: []u32,
+
+    pub fn deinit(self: *TreeAccept, allocator: std.mem.Allocator) void {
+        allocator.free(self.tokens);
+        allocator.free(self.nodes);
+    }
+};
+
+/// Walk the tree against the trunk's per-row argmax and commit the agreeing
+/// path. `argmax[i]` is the token the trunk predicts AFTER node `i`, so the
+/// walk follows, from the anchor, the child whose token equals the trunk's
+/// prediction at the current node — exactly the linear rule, generalised so a
+/// wrong first draft still commits its correct sibling instead of nothing.
+pub fn acceptTree(allocator: std.mem.Allocator, tree: DraftTree, argmax: []const u32) !TreeAccept {
+    if (argmax.len != tree.nodes()) return error.TreeArgmaxMismatch;
+    const cap: usize = tree.nodes() - 1;
+    const tok_buf = try allocator.alloc(u32, cap);
+    errdefer allocator.free(tok_buf);
+    const node_buf = try allocator.alloc(u32, cap);
+    errdefer allocator.free(node_buf);
+    var n: usize = 0;
+    var cur: u32 = 0;
+    var step: usize = 0;
+    while (step < tree.nodes()) : (step += 1) {
+        var next: ?u32 = null;
+        var c: u32 = 1;
+        while (c < tree.nodes()) : (c += 1) {
+            if (tree.parents[c] == cur and tree.tokens[c] == argmax[cur]) {
+                next = c;
+                break;
+            }
+        }
+        const child = next orelse break;
+        tok_buf[n] = tree.tokens[child];
+        node_buf[n] = child;
+        n += 1;
+        cur = child;
+    }
+    return .{
+        .tokens = try allocator.realloc(tok_buf, n),
+        .nodes = try allocator.realloc(node_buf, n),
+    };
+}
+
+test "dflash: the accept walk commits a whole linear tree when the trunk agrees" {
+    const t = std.testing;
+    const a = std.testing.allocator;
+    const parents = [_]u32{ 0, 0, 1, 2 };
+    const tokens = [_]u32{ 7, 11, 12, 13 };
+    const depths = [_]u32{ 0, 1, 2, 3 };
+    const tree = DraftTree{ .parents = &parents, .tokens = &tokens, .depths = &depths };
+    const argmax = [_]u32{ 11, 12, 13, 99 };
+    var acc = try acceptTree(a, tree, &argmax);
+    defer acc.deinit(a);
+    try t.expectEqualSlices(u32, &[_]u32{ 11, 12, 13 }, acc.tokens);
+    try t.expectEqualSlices(u32, &[_]u32{ 1, 2, 3 }, acc.nodes);
+}
+
+test "dflash: the accept walk takes the matching sibling and stops when the path ends" {
+    const t = std.testing;
+    const a = std.testing.allocator;
+    // anchor -> {11 (node 1), 21 (node 2)}; only node 1 has a continuation.
+    const parents = [_]u32{ 0, 0, 0, 1 };
+    const tokens = [_]u32{ 7, 11, 21, 12 };
+    const depths = [_]u32{ 0, 1, 1, 2 };
+    const tree = DraftTree{ .parents = &parents, .tokens = &tokens, .depths = &depths };
+    // The trunk wants 21 at the anchor (the sibling), then nothing follows node 2.
+    const argmax = [_]u32{ 21, 99, 99, 99 };
+    var acc = try acceptTree(a, tree, &argmax);
+    defer acc.deinit(a);
+    try t.expectEqualSlices(u32, &[_]u32{21}, acc.tokens);
+    try t.expectEqualSlices(u32, &[_]u32{2}, acc.nodes);
+}
+
+test "dflash: the accept walk rejects a tree whose argmax does not line up" {
+    const a = std.testing.allocator;
+    const parents = [_]u32{ 0, 0 };
+    const tokens = [_]u32{ 7, 11 };
+    const depths = [_]u32{ 0, 1 };
+    const tree = DraftTree{ .parents = &parents, .tokens = &tokens, .depths = &depths };
+    try std.testing.expectError(error.TreeArgmaxMismatch, acceptTree(a, tree, &[_]u32{11}));
+}
+
+
 pub fn groupedDynConv(hidden: mlx.mlx_array, dynamic: mlx.mlx_array, base: mlx.mlx_array, group_size: u32, s: mlx.mlx_stream) !mlx.mlx_array {
     if (try @import("dflash_conv.zig").apply(s, hidden, dynamic, base, group_size)) |out| return out;
     return groupedDynConvReference(hidden, dynamic, base, group_size, s);
@@ -1850,6 +2038,7 @@ pub fn forwardBlockPrefix(model: *const DflashModel, ctx: *DflashCtx, noise_embe
     if (rows == 0 or rows > mlx.getShape(noise_embeds)[1]) return error.InvalidDflashPrefix;
     return forwardBlockMode(model, ctx, noise_embeds, anchor_pos, blockTailEligible(model, ctx, noise_embeds), rows);
 }
+
 
 var tail_mask: ?mlx.mlx_array = null;
 var tail_mask_shape: [4]usize = .{ 0, 0, 0, 0 };

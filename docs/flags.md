@@ -94,6 +94,8 @@ The map is the code's: every argument the parsers accept, at `main` 393228b9 les
 | `--temp` | at least 0; `0` offline; serve: default temperature before `generation_config.json` (main.zig:653) | operator | help, usage; 2 tests | keep |
 | `--top-p` | above 0, at most 1; model config → serve default for requests that omit it (main.zig:657) | operator | help; 1 test | keep |
 | `--top-k` | model config → serve default for requests that omit it (main.zig:660) | operator | help; 1 test | keep |
+| `--min-p` | 0 (off) to 1; serve default for requests that omit it; no model default (main.zig:663) | operator | help; 1 test | keep |
+| `--tools-think-cap` | off → an effort word whose decode budget caps thinking on tool-carrying chat requests; the template's `tools_reasoning_effort` is an instruction only (main.zig:669) | operator | help, chat-template notes | keep |
 | `--preserve-thinking` | template default → keep every turn's thinking, `on` or `off`; also in settings (main.zig:876) | user | help, usage; 0 tests (settings test) | keep |
 
 ## Logging, diagnostics and info

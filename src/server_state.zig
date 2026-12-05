@@ -160,6 +160,11 @@ pub const ServerConfig = struct {
     default_temperature: ?f32 = null,
     default_top_p: ?f32 = null,
     default_top_k: ?u32 = null,
+    /// `--min-p`: the min-p floor for requests that omit `min_p`; null = the 0-off fallback.
+    default_min_p: ?f32 = null,
+    /// `--tools-think-cap`: an effort word whose decode budget caps thinking on tool-carrying chat requests;
+    /// null = off. The template's `tools_reasoning_effort` is an instruction only, so this is the enforcement.
+    tools_think_cap: ?[]const u8 = null,
     /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode;
     /// 0 = flag not given, the model's default then the engine's apply). Read through `launchMaxTokensDefault`.
     default_max_tokens: u32 = 0,

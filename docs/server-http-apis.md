@@ -286,7 +286,7 @@ before reading a completed stream and requires clean EOF.
   | `temperature` | all | served, 0..2 | 1: scales the logits |
   | `top_k` | all | served, 0..1000, 0 off | 2 |
   | `top_p` | all | served, 0..1 | 3 |
-  | `min_p` | chat, completions, Responses (a Messages request carrying it is a 400: Anthropic has no such field) | served, 0..1, 0 or omitted off; no launch flag or model default | 4: keeps p ≥ `min_p` × the top p |
+  | `min_p` | chat, completions, Responses (a Messages request carrying it is a 400: Anthropic has no such field) | served, 0..1, 0 or omitted off; `--min-p` sets the serve default, no model default | 4: keeps p ≥ `min_p` × the top p |
   | `typical_p`, `tfs_z` | all | accepted only at 1 | not run |
   | `top_a`, `mirostat`, `dry_multiplier`, `xtc_probability` | all | accepted only at 0 | not run |
   | `logprobs`, `top_logprobs`, Responses `include: ["message.output_text.logprobs"]` | chat, completions, Responses | accepted only at the value that turns them off (chat `logprobs` false, `top_logprobs` 0, null); any other value is a 400 naming the field, and so is a legacy completion's integer `logprobs` at any value, 0 included | not served |

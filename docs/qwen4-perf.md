@@ -1227,3 +1227,320 @@ two requests coexist); `--prefix-cache-mem` (a RAM entry rebinds instead of rehy
 resident, which this box does not have spare). The chunk itself - 93% Cooler rows at 389 KB/row - is the only
 structural item left: tiling the rate-group, PLE or head rows inside a chunk would shrink it, and it needs a
 boot-per-arm measurement ([measurement](process-measurement.md)).
+
+## M1 Max 64 GB: the 2026-11-30 "decode regressed to 30 tok/s" campaign
+
+The report: "decode averages 30 tok/s and prefill 300, far from the 88 tok/s ceiling." Measured on this box
+(32-core GPU, `iogpu.wired_limit_mb=59000`, AC, GPU 1296 MHz `nominal`), binary `e20722f9` + the branch's working-tree
+WIP, ReleaseFast, sha256 `691328a9…`, built 2026-11-30 20:20, `taskpolicy -a`, no competing GPU job.
+
+`tests/bench.sh`-equivalent (`sushi bench --model <pack> --rungs 4k,64k --tokens 128 --code-only`, kv8, chunk
+2048, MTP 1..2), 3 samples a rung:
+
+| rung | prefill tok/s | decode tok/s |
+|---|---|---|
+| 4k | 343 (cold ladder) | 50.0 / 50.0 / 50.0 |
+| 16k | 299 | 45.5 / 45.1 / 44.6 |
+| 64k | 293 | 48.3 / 48.2 / 48.4 |
+
+- **Decode is FLAT with context.** The decode meter (`SUSHI_DECODE_FWD_UBENCH=8`, `_KV=4096` vs `65536`) reads
+  34.09 / 55.67 ms a forward at 1 / 3 rows at 4k and **32.76 / 52.37 at 64k**; GPU busy 31.24 / 31.90, host build
+  3.4-5.6 ms, 1331-1334 dispatches behind 1069 barriers in 9-12 command buffers, GPU idle 0.9-2.9 ms. Prefill is flat
+  too (343 -> 293 from 4k to 57k).
+- **The 30 tok/s is the serial fallback, not a leak.** Past 32k the adaptive gate prices a 3-row round against a
+  serial token and picks serial for prose; a serial token is 33-34 ms = 29 tok/s. `[mtp-trace]` (`SUSHI_MTP_TRACE=1`)
+  splits a round at 4k into build 8.4 CPU / wait 48.0 GPU / head 0.19 / everything else 0.4, and at 64k into
+  7.3-20.4 / 41.5-52.5 / 0.04 — the head is free and the round barely moves with context.
+- **The 88 tok/s figure is the byte roof, unreachable on these readers.** A token must read 4.05 GiB (dense trunk
+  2.843 + 10/512 routed 0.764 + lm_head 0.444) = 4.35 GB: 12.3-13.6 ms at 320-355 GB/s, i.e. 73-81 tok/s. The trellis
+  decode readers sit at the same ALU ceiling from either kind of weight: dense 6-bit 283 GB/s (= 377 G weights/s),
+  routed ~3.2-bit 140 GB/s (= 350 G weights/s). Narrower weights buy bytes, not time.
+
+One-row kernel attribution (`SUSHI_ENGINE_KERNEL_PROF=all`, 34.37 ms a forward over 1334 dispatches), ms and the
+bytes each block reads against that effective rate:
+
+| block | ms | GB/s |
+|---|---|---|
+| MoE experts (pair 4.45, down 2.42, prep 0.52, mid 0.50, finish 0.78, reduce 0.59) | 9.26 | 89 |
+| dense trellis trunk (96 dispatches) | 7.53 | 248 |
+| lm_head | 1.35 | 354 (roof) |
+| hyper-connection reads (u 2.49, d 2.60, n 1.58) | 6.67 | 50 |
+| QSA attention (qsplit 1.33, merge 0.52, select 0.20, qk-norm 0.12) | 2.17 | 28 |
+| router (fused gate 1.16 + dense-router rows 0.85) | 2.00 | 65 |
+| GDN (recur 1.03, normgate 0.28, affine qmv 1.00) | 2.31 | 152 |
+
+- One more verify row costs **10.4 ms** ((52.4-31.9)/2 at 64k), so MTP pays only above ~1.55 tokens a round.
+- **The host graph build is 7.3-8.6 ms of every 57-60 ms round (13-15%)** and runs beside an idle GPU: the largest
+  single structural item left on this box.
+- **IO:** with everything resident the SSD is idle in decode (iostat median 0.5 MB/s over three 256-token samples);
+  a cold n-gram table (`SUSHI_NGRAM_WARM=0`) decodes identically (32.80 ms, 1069 barriers) — no per-token PLE faults.
+- **Prefill, served and uncached** (`--no-mtp --prefix-cache-mem 0`, kv8): 2000 tokens in one 2000-row chunk at
+  **366.6 tok/s**; 8200 tokens with 6231 new at auto width (4096 then 2048) at **324.8 tok/s**. Both sit in the
+  recorded 2048-chunk band (322-326), so nothing here contradicts `serve-max.sh`'s chunk pin.
+- **The chunk size is NEUTRAL — measured, not inherited.** `sushi bench --rungs 4k,16k`, 3 samples a rung, one boot
+  an arm, same corpus: chunk 2048 reads 343 / 307 / 299 tok/s at 4k / 8k / 16k and chunk 4096 reads 339 / 303 / 311.
+  The 4096 arm also bills 1 630 MB a chunk against 815, so the pin stays at 2048. The launcher's "4096 is SLOWER
+  (284-313)" note is superseded by this pair; both are inside 4%.
+- A `[warm] a 4097-token request at 4096-row chunks` trace (9.78 s, `[prefill-trace]`) is the BOOT WARM, not your
+  request, and a kprof+debug boot inflates any wall it prints — do not read 416 tok/s out of it. Prefill attribution
+  needs a boot that reports ~10 command buffers, plus `--prefix-cache-disk off` and a nonce prompt (or
+  `SUSHI_PREFILL_UBENCH`).
+
+### The per-row ALU wall: what does and does not amortise a verify row (2026-11-30, M1 Max 64 GB)
+
+A verify row costs the served kernels 10.4 ms (GPU busy 31.9 -> 52.4 ms for two extra rows at 64k). Three candidates
+measured on this tree, all with `sushi-ubench` (`--contended`):
+
+**1. The sorted/GEMM body depends entirely on its WINDOW.** Dense `qwen_q_k6 [12288x2560] n96`, us a call:
+
+| rows | rows arm (served) | GEMM, WIN 24 (default) | GEMM, WIN 8 | streaming floor | WIN8/rows | WIN8/floor |
+|---|---|---|---|---|---|---|
+| 1 | 88.2 | 281.5 | 163.0 | 68.9 | 1.85 | 2.37 |
+| 3 | 133.0 | 280.6 | 152.7 | 70.2 | 1.15 | 2.18 |
+| 5 | 176.8 | 294.2 | 153.2 | 67.7 | **0.87** | 2.26 |
+| 8 | 250.9 | 283.0 | 171.5 | 68.6 | **0.68** | 2.50 |
+
+**A "low-row MMA body" is structurally impossible on this ISA: `simdgroup_matrix` is 8x8.** The M1 body
+(`GEMM_SIMDMAT_SOURCE`) stages nothing in threadgroup memory — it builds every fragment in registers (`smat_group` ->
+`half2 p[4]`, `b[..].thread_elements()` from scalar `x` loads) — and its row granularity is the MMA tile:
+`MB = (WIN + 7) / 8`, `m = mb*8 + fn` with `fn` spanning 0..7, and only the STORES mask `m < nlive`. So a verify of
+ANY width up to 8 computes eight rows of MMA. That is measurable and measured: the same shape costs **163.0 us at
+1 row and 171.5 at 8 rows (+5%)** at `WIN=8`. At depth 2 (3 rows) it does 3/8 useful work and loses to the lane arm
+(152.7 against 121.6); it can only win at 5-8 rows, where acceptance does not pay (depth 6 -> 46.7 tok/s).
+Rate-independence confirms it is MMA work and not decode: the 4-bit bank reads 33% fewer bytes and does 67% less
+decode, and takes 145.8 us against the 6-bit bank's 152.7 (4.5%). There is no 4-row or 3-row matrix tile to design
+around, so the only way to feed MMA is >=8 rows — the depth the model refuses.
+
+**Depth 6 is the practical verify width, not depth 2 (corrected 2026-11-30).** An earlier reading compared depth 6's
+46.7-47.6 against a depth-2 arm of 50.0; that 50.0 does not reproduce on this box (same binary, same 4k code arm,
+1296 MHz: 45.7 / 46.0 / 46.2, and the 50.0 came from an adaptive run). By round accounting depth 6 is **equal or
+better**: `spec-stats` reads attempts=17 accepts=83 (4.9 tokens a round) at 47.5 tok/s, against attempts=22-24
+accepts=42-46 (2.0 a round) at 46.0. Same round wall, 2.4x the tokens accepted. So the verify really does run 5-8
+rows in practice, which is exactly the width where the WIN-8 GEMM body is 0.68x (8 rows) / 0.87x (5 rows) -- the arm
+was declined on a premise that does not hold and is back in play. What does *not* survive is the marginal-row model
+above: a marginal row is cheap because acceptance per row stays high to width 8 on this model.
+
+**DFlash2 is the best round on this box, and it needs no kernel work (measured 2026-11-30).** The MLX-only rule in
+`arch/flags.zig` is policy, not capability: the round (`dflash_round.nextDflash`) verifies through the same
+`forwardWith`/`capture_layers`/`capture_ssm_seq` context MTP uses, and the engine already sets per-position SSM capture
+for verify widths 1..16 (`model_load.zig:2686`). Measured on the MLX engine (its only sanctioned home), 4k code:
+
+| arm | decode tok/s | tokens/round | per-draft |
+|---|---|---|---|
+| MLX + MTP depth 2 | 41.1 / 41.4 | 2.0 | - |
+| MLX + DFlash2 | **43.0 / 50.0 / 48.2** | **5.40** | 88.5% |
+
+In per-token cost, the same run's own `predicted_ms / completion_n` (so engine drift cancels inside each arm):
+Cooler+MTP2 **21.66-21.88 ms**, Cooler+MTP6 **20.99-21.42**, MLX+MTP2 **24.15-24.35**, MLX+DFlash2
+**19.99-20.76**. DFlash2 is therefore **16-18% faster per token than MTP on the same engine** (24.2 -> 20.4) — a robust,
+engine-controlled result — but MLX's own ~11% handicap eats most of it when compared with Cooler+MTP (21.7): the
+cross-engine edge is only 4%, inside this box's same-config drift (one Cooler arm read 50.0 this morning and 46.0 in
+the afternoon). So "switch the launcher to MLX+DFlash2" is a coin flip, not an established gain; what is established is
+that the drafter is worth 16-18% and the engine it is stranded on costs about the same. `partial_rounds=4` of 20, `block_size=8`, drafter `df2-q8.pack` (8-bit/gs64, 5 layers, taps 5/15/25/35/45).
+It is also the width the WIN-8 MMA body wants: 5-8 rows a round, which is why that arm is back in play.
+
+**The WIN-8 simdmat arm cannot pay on a mixed-width round even once it is in the manifest.**
+`gemmWindowRows()` returns the env override, else `GEMM_WINDOW_ROWS_SIMD` on non-NAX; forcing `WIN=8` routes *every*
+dispatch of <=8 rows to the simdmat body, and the ubench prices that body at 1.61x (1 row), 1.10x (3 rows), 0.94x
+(5 rows) and 0.71x (8 rows) against the lane arm. A depth-6 round stops early on partial rounds (attempts 17, accepts
+83 -> many 1-4 row verifies), so the losses at <=3 rows cancel the wins at >=5. What would pay is a **per-dispatch**
+body choice (lane <=4 rows, simdmat >=5), which is a host change in the dispatch path, not a knob.
+
+It is also unreachable as built — a manifest gap, not a measurement. The host already
+resolves `sushi_exl3_k4_gemm_simdmat_spec1_w15_*` (`stock.zig`), but `cooler_pipelines.zig` does not list it, so the
+installed `sushi.metallib` cannot supply it and the load fails (`kernel not in sushi.metallib`). Adding the pipeline to
+that list (host change + relink) is the prerequisite for any depth-6 A/B of the body; until then its 0.68x/0.87x row
+numbers are ubench-only facts. Related contract note: `HC_FUSED_*` is held to **per-element parity, not byte
+identity** ("only accumulation order differs"), so the 8-simdgroup / one-threadgroup-per-row shape is not locked —
+a 16/32-simdgroup reduce or split-H scratch is admissible under `qwen4_hc.zig`'s
+`fused hyper-connection read matches the op chain per element` test.
+
+**Production is now the MLX engine + DFlash2 (2026-12-01), configured in `~/.sushi/serve-max.sh`** (`--qwen-mlx-engine
+--drafter /Users/pc/models/Qwen3.8-Flash-Next-DFlash2`; the MTP depth pin stays as the fallback if the sidecar is
+missing). `sushi-ctl status` reports `engine mlx`, and sushi-ctl has no config of its own: it execs that launcher and
+reads `model-settings.json` for kv/ctx/mtp, none of which changed.
+
+Drafter-width sweep (`SUSHI_DFLASH_QUANT_BITS`, 3 samples each, same boot flags): 8-bit 48.1 / 53.3 / 49.7,
+4-bit 47.9 / 49.3 / 56.9, 6-bit 44.1 / 49.7 / 50.7 tok/s, and per-token cost 20.1 / 20.3 / 20.1 ms — **flat, because
+the drafter is 760 MB and the round is the trunk's 5.4-row verify**. Acceptance is *identical at every width*
+(attempts=20, accepts=108, 5.40/round, per-draft 88.5%): the knob is a free **memory** lever (half the footprint at
+4-bit, no acceptance loss), not a speed one. The log confirms it applied (`weights=4-bit/gs64`).
+
+Live gates on the switched launcher, 8080: a normal 180-token answer 5.44 s (33 tok/s end-to-end incl. TTFT); a
+tool-shaped turn produced `get_stock_price {"ticker":"NVDA"}` in 3.23 s with **no `decodes serially` line** (the
+constrained-turn fallback did not engage); two concurrent streams 19.6 / 18.4 tok/s each, both `mode=dflash`
+(avg_per_round 4.22 / 3.29, per_draft 83-84%), `runtime_disabled=false`.
+
+**On short turns the switch is a regression, and the two drafter knobs that matter are the depth bounds (2026-12-01).**
+Same 180-token chat request, one boot an arm, warmup discarded:
+
+| arm | tok/s | tokens/round | per-draft |
+|---|---|---|---|
+| Cooler + MTP (previous launcher) | 40.5 / 43.0 / (23.9 stall) | 1.38 | 69.1% |
+| MLX + DFlash2, rows 2..8 | 37.8 / 37.4 / 38.6 | 2.53 | ~82% |
+| MLX + DFlash2, rows 2..4 | 39.1 / 39.4 / 38.0 | 2.16 | ~82% |
+
+DFlash2 accepts nearly twice the tokens a round yet is **5-10% slower** on this shape: a ~600-token prompt makes each
+round's fixed cost (drafter block forward + selector + MLX's per-op penalty) dominate what the extra accepted token
+buys. The bench's 48-53 tok/s needs the 4k prompt. So the switch is right for long-context work and wrong for chat
+turns; both launchers are kept — `serve-max.sh` (MLX + DFlash2, live) and `serve-max-mtp.sh` (Cooler + MTP), one
+`SUSHI_LAUNCHER=` away. `--drafter-max-depth 4` is the better short-turn bound when DFlash2 is wanted; `2..8` is the
+better long-prompt one.
+
+Running the same drafter on the engine is not a flag: with the `--drafter` refusal lifted, the load dies at
+`mlx_quantize: an MLX stream inside a forward of the engine` (MlxError) — the sidecar's own load path issues MLX ops,
+which the engine forbids. So `--drafter` is MLX-only by *capability*; hosting it on Cooler means reimplementing its
+five-layer block forward and selector in engine kernels.
+
+- The body's block count is compile-time `(WIN+7)/8`, so WIN 24 pays three 8-row blocks whatever the run: at 1-3 rows
+  it is 3.2x and 2.1x the rows arm and looks dead. **At `SUSHI_EXL3_GEMM_WIN=8` (one block) it is row-flat at ~153 us
+  and overtakes the rows arm from 5 rows (13% faster) to 8 (32% faster)** — still 2.2x the streaming floor, because
+  the weights are decoded into fragments and re-run per 8-row block.
+- It is a depth lever, not a verify-2 arm: at 3 rows WIN8 is still 15% slower. And on narrow projections it loses
+  badly (640-wide: 101 us against the rows arm's 23.6), so any switch has to be per-shape.
+- Not measured here: whether a purpose-built low-row body (weights decoded once, 8 or 16 rows applied, no window
+  table) could approach 1.5x floor. Nothing in the tree does that.
+
+**2. Expert row-grouping is neutral, not a loss.** The bench's `grouped` arm is the ubench-only masked `moeDecode`,
+not the served path; the served path is `moeRagged`, reached only with `rate_groups.group_force` set (arms `ragged`,
+`group2`, `group4` were added to `shared.exl3_rate_groups` for this). Flash-Next geometry, g2 layout, SPEC1:
+
+| rows | ragged (served) | group2 | group4 |
+|---|---|---|---|
+| 1 | 179.2 | 181.7 (+1.4%) | 177.9 (-0.7%) |
+| 4 | 577.9 | 601.0 (+4.0%) | 569.8 (-1.4%) |
+
+So sharing a weight tile across 4 rows buys nothing: the slot is bound by its own per-row FMAs and input path, not by
+the decode (the doc's own "4-7% of the expert kernels" reading). `groupedOn`'s `inter >= 1536` is not what costs
+Flash-Next its speed.
+
+**Consequence.** At 1 row the dense reader is already 1.28x a pure read, so making the decode free buys <=22% of the
+trunk (~1.6 ms of a 34 ms token). The per-row term is FMA work that no existing body amortises on this GPU: an MTP
+round stays ~31.9 + 10.4 ms a row, i.e. ~50 tok/s at depth 2, ~57 at depth 4, ~61 at depth 8 — the depth curve, not
+the 88 tok/s serial roof, is the ceiling here. The one large non-ALU item left is the host graph build (7.3-8.6 ms of
+a 57-60 ms round).
+
+Ruled out on measurement (do not retry without a new reason): the HC `read_u` threadgroup as one simdgroup
+(26.5 -> 32.1 us a call); hoisting the HC walk's loads inside the `h` loop only (kernel -8%, end-to-end inside boot
+noise at 48.6 vs 50.0 tok/s); `SUSHI_DECODE_ASYNC_LADDER=4` on the verify path (46.6 vs 50.0). Two boots of one
+build also ran `0 barriers / 1333 command buffers / 13.9 ms idle` (44-48 ms a forward) against 1069 / 12 in every
+other boot of the same source, unrelated to the n-gram warm or the boot-time manifest recompile: check
+`barriers > 0 and ~10 command buffers` before trusting a decode-metric boot.
+
+**Host-build overlap, measured negative (2026-11-30).** A served MTP round is 60.1 ms: "verify" (host build)
+11.8 + `eval` (GPU) 46.8; `SUSHI_MTP_TRACE=1`. The verify width could not take `Trunk.ladderStepMulti` at all
+(`seq_len != 1`), so the gate was opened for 1..16 rows and measured with `SUSHI_DECODE_ASYNC_LADDER=4`:
+
+| arm | round ms | build ms | eval ms | decode tok/s |
+|---|---|---|---|---|
+| ladder off | 60.12 | 11.77 | 46.83 | 49.2 |
+| ladder stride 4 | 66.66 | 16.09 | 49.64 | 47.7 |
+
+The kicks engage (18 vs 10 command buffers in the 10-forward meter) and still lose: each commit costs ~0.35 ms and
+the round's build is pre-loop host work (gathers, acceptance bookkeeping, PLE), not per-layer encoding, so a
+mid-forward hand-over has nothing to hide. The meter agrees within noise (3 rows 54.50 -> 53.95 ms). Same verdict as
+the batched S=1 ladder that ships off.
+
+Re-measured at a PINNED depth (`--mtp-min-depth 2 --mtp-max-depth 2`, same prompt, greedy) so both arms verify three
+rows and accept the same drafts: round 58.94 -> 59.07 ms (build 13.93 -> 13.20, eval 43.94 -> 44.97) — net zero — and
+the 96-token greedy completion is **byte-identical** between the arms. The apparent acceptance difference in the
+adaptive pair (m_avg 2.22 vs 2.53) was the round-cost planner choosing another depth, never a changed token.
+
+**Where the verify "build" goes, and why it is not removable (sampled + drained, 2026-11-30).** `QWEN4_OPCOUNT=1`
+reads **5144 ops** for a 3-row verify; `mtpRoundVerify` times **12.3-13.4 ms** for them (2.6 us/op) against the
+meter's 5311 ops in 3.79 ms (0.71 us/op). A `sample` of the inference thread in that window puts **14 of 34 samples in
+`mlx_array_eval -> core.hostRead -> waitFor -> MTLCommandBuffer.waitUntilCompleted`**, under
+`forwardQwen4With:2023 -> pleForward:515 -> pleGatherBf16:1390` — the layer-1 n-gram PLE gather's ids read (the one
+unconditional host sync of a forward; the deferred leaf is off on the engine by construction, `pleEmbedding`'s
+`!mlx.engine.isStream`).
+
+The split is settled by the existing drain diagnostic, same request, one boot an arm (`--mtp-min-depth 2
+--mtp-max-depth 2`, greedy):
+
+| phase, ms a round | sync off | `SUSHI_MTP_TRACE_SYNC=1` |
+|---|---|---|
+| sync (pending GPU work) | 0.00 | **5.21** |
+| verify (the forward alone) | **12.33** | **5.71** |
+| eval | 42.69 | 43.21 |
+| total | 55.84 | 54.81 |
+
+So the "build" is **~5.2 ms of waiting on the draft head's graph — the verify's required input — plus ~5.7 ms of real
+encode**; draining only moves the 5.2 ms to `sync`, and the round is unchanged. That also explains the boot-to-boot
+spread of 7.1-13.9 ms: it is the pending work, not a variable encode cost. With the GPU at **91.4% busy** (2279 ms
+busy, 213 ms idle in a served request) and GPU busy exceeding the `eval` wait in the meter (53.57 against 50.71),
+the round is GPU-bound and the host is the one waiting: there is no removable 8 ms, and no host-side overlap left to
+take. Trace note: `ple_sync=0.00` under-reports the ids sync because `mtp_round.zig:1418` zeroes
+`verify_laps.ple_sync_ns` after the build set it.
+
+Ruled out on measurement (do not retry without a new reason): the HC `read_u` threadgroup as one simdgroup
+(26.5 -> 32.1 us a call); hoisting the HC walk's loads inside the `h` loop only (kernel -8%, end-to-end inside boot
+noise at 48.6 vs 50.0 tok/s); `SUSHI_DECODE_ASYNC_LADDER=4` on the verify path (46.6 vs 50.0). Two boots of one
+build also ran `0 barriers / 1333 command buffers / 13.9 ms idle` (44-48 ms a forward) against 1069 / 12 in every
+other boot of the same source, unrelated to the n-gram warm or the boot-time manifest recompile: check
+`barriers > 0 and ~10 command buffers` before trusting a decode-metric boot.
+
+**Host-build overlap, measured negative (2026-11-30).** A served MTP round is 60.1 ms: "verify" (host build)
+11.8 + `eval` (GPU) 46.8; `SUSHI_MTP_TRACE=1`. The verify width could not take `Trunk.ladderStepMulti` at all
+(`seq_len != 1`), so the gate was opened for 1..16 rows and measured with `SUSHI_DECODE_ASYNC_LADDER=4`:
+
+| arm | round ms | build ms | eval ms | decode tok/s |
+|---|---|---|---|---|
+| ladder off | 60.12 | 11.77 | 46.83 | 49.2 |
+| ladder stride 4 | 66.66 | 16.09 | 49.64 | 47.7 |
+
+The kicks engage (18 vs 10 command buffers in the 10-forward meter) and still lose: each commit costs ~0.35 ms and
+the round's build is pre-loop host work (gathers, acceptance bookkeeping, PLE), not per-layer encoding, so a
+mid-forward hand-over has nothing to hide. The meter agrees within noise (3 rows 54.50 -> 53.95 ms). Same verdict as
+the batched S=1 ladder that ships off.
+
+Re-measured at a PINNED depth (`--mtp-min-depth 2 --mtp-max-depth 2`, same prompt, greedy) so both arms verify three
+rows and accept the same drafts: round 58.94 -> 59.07 ms (build 13.93 -> 13.20, eval 43.94 -> 44.97) — net zero — and
+the 96-token greedy completion is **byte-identical** between the arms. The apparent acceptance difference in the
+adaptive pair (m_avg 2.22 vs 2.53) was the round-cost planner choosing another depth, never a changed token.
+
+**Where the verify "build" goes (sampled, 2026-11-30).** `sample` of the inference thread during a pinned-depth round,
+plus `QWEN4_OPCOUNT=1`: the 3-row verify encodes **5144 ops in 13.44 ms = 2.61 us/op**, against the meter's 5311 ops
+in 3.79 ms = **0.71 us/op** — same op mix, 3.7x the per-op cost, so the time is stalls, not work. The sampled chain is
+unambiguous: of 34 samples inside `mtpRoundVerify`, **14 (41%)** sit in
+`forwardQwen4With:2023 -> pleForward:515 -> pleGatherBf16:1390 -> mlx_array_eval -> core.hostRead -> waitFor ->
+MTLCommandBuffer.waitUntilCompleted` — i.e. **the layer-1 n-gram PLE gather forces a GPU wait to read its ids**
+(~5.5 ms a round). The deferred-leaf mechanism that removes exactly this is **disabled on the engine by construction**
+(`pleEmbedding`: `if (ctx.lazy_ids and !mlx.engine.isStream(self.s) and ...)`) because the engine runs each op as it is
+built. Note `[mtp-trace] … ple_sync=0.00` under-reports it: `mtp_round.zig:1418` zeroes `verify_laps.ple_sync_ns`
+AFTER the build set it, so the trace never showed this cost.
+
+**But the stall is not wall time.** The engine's own accounting says the GPU is saturated: the 3-row meter forward
+shows GPU busy 53.57 ms against an `eval` wait of 50.71 (GPU work runs during the build), and the served request reads
+**91.4% busy** (2279 ms busy, 213 ms idle). So the 13.4 ms host build is hidden behind queued GPU work — which is also
+why the async ladder bought nothing. The round is GPU-bound: ~53.5 ms of GPU plus ~5.4 ms of true idle, and only that
+idle (9%) is what a *faster submit* could reclaim.
+
+ That
+spread (7-14 ms, up to 24% of a round) looks like per-round allocation/first-touch work rather than encoding, and
+unlike a kick it could be REMOVED rather than hidden — worth an instrumented look at the verify phase's sub-steps.
+
+## Exl3 MoE prefill: the fused gate+up pair kernel (2026-12-02, M1 Max 64 GB)
+
+`moePrefill` launched `gemm_gate` and `gemm_up` as two dispatches over the same window table. `innerGemmSortedTablePair`
+(`src/exl3/expert_exl3_kernels.zig`) runs both planes in one launch, selected by the grid's z index, with the plane
+pointers bound once per threadgroup. Registered in `src/tensor/metallib_exl3.zig` as `sushi_exl3_k4_gemm_sorted_pair{,_tm}`.
+
+**Grid semantics (cost a day):** `mlx_fast_metal_kernel_config_set_grid` takes **threads**, not threadgroups. The pack
+body's x grid is `out_tiles * 128`; passing `out_dim` collapses to one 128-thread group, so only output tile 0 is
+computed — the failure signature is "element 0 correct, the rest zero", and the live model still looks fine on a short
+prompt because a short prefill routes through the clamped decode arm, not `moePrefill`.
+
+**Verdict: numerically correct, not faster — opt-in only (`SUSHI_PAIR_GEMM=1`).** Parity is exact
+(`test "exl3 pair GEMM planes match the single-plane kernel"`, 0 mismatches; full `-Dmodel=exl3` suite green). Prefill
+on a 4 013-token prompt, 3 runs per arm, unique nonce each:
+
+| arm | prefill tok/s | mean |
+|---|---|---|
+| two launches (default) | 328.7 / 347.9 / 349.1 | **341.9** |
+| fused, inline select | 324.2 / 335.0 / 328.9 | 329.4 |
+| fused, hoisted pointers | 203.8 / 191.4 / 254.7 | 216.6 |
+
+Removing 48 dispatches per prefill pass does not pay: the body is instruction/ALU-bound, and the fused launch loses the
+overlap the two separate dispatches had. The remaining fusions (rope into the projection, router-emitted id-sorted slots)
+are each ~1 dispatch per layer for the same reason — the 5x headroom in the barrier count is not reachable by shaving
+single dispatches.

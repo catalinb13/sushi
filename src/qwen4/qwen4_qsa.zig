@@ -32,6 +32,7 @@ const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const capBufAppend = trunk_mod.capBufAppend;
 const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const diagEnvValueOn = trunk_mod.diagEnvValueOn;
+const fused256Enabled = trunk_mod.fused256Enabled;
 const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
 const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
@@ -78,6 +79,27 @@ pub fn qsaPrefillGatherMinKv() c_int {
     if (qwen4_qsa_gather.qsa_gather_min_kv_override != null) return qsaGatherMinKv();
     const serving = qsaNaxEnabled() and qsaNaxOsOk() and verifyQmmNaxAvailable();
     return qsaPrefillGatherMinKvFrom(FUSED256_MIN_Q_LEN, serving, null);
+}
+
+/// Whether `row_sparse` forces block selection regardless of `gather_floor`.
+/// Packed/sparse-attn arms always gather blocks; when BF16 `head_dim=256` fused256 serves
+/// without a packed-gather win, defer to `gather_floor` (`sushi_attn_p256` with `QSA=1`).
+pub fn qsaRowSparseBlocks(
+    quantized: bool,
+    seq_len: c_int,
+    kv: c_int,
+    kb: c_int,
+    ratio: c_int,
+    head_dim: c_int,
+    q_dtype: mlx.mlx_dtype,
+) bool {
+    if (!qsaAttnKernelEnabled()) return false;
+    if (qsaSparseAttnServes(quantized, seq_len)) return true;
+    if (!quantized or seq_len < FUSED256_MIN_Q_LEN) return false;
+    return qsaPackedGatherServes(seq_len, kv, kb, ratio) or
+        !fused256Enabled() or
+        head_dim != 256 or
+        q_dtype != .bfloat16;
 }
 
 pub var qsa_batched_gather_logged: bool = false;
@@ -828,10 +850,9 @@ pub fn warmPackedGather(xfm: *Trunk) !void {
     if (layer == cfg.num_hidden_layers) return;
     var view = try xfm.cache.denseViewPacked(layer, xfm.s);
     defer view.deinit();
-    if (!view.has_quant_triple) return;
     const rows: c_int = @intCast(tail[1]);
     const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
-    const kv = mlx.getShape(view.k_triple_q)[2];
+    const kv = if (view.has_quant_triple) mlx.getShape(view.k_triple_q)[2] else view.kShape()[2];
     if (kv < rows) return error.WarmCacheTooShort;
     const kb: c_int = @min(@divTrunc(kv, ratio), @as(c_int, @intCast(cfg.indexer_budget / cfg.indexer_compress_ratio)));
     var q = mlx.mlx_array_new();
@@ -841,9 +862,17 @@ pub fn warmPackedGather(xfm: *Trunk) !void {
     var blocks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(blocks);
     try mlx.check(mlx.mlx_zeros(&blocks, &[_]c_int{ 1, rows, kb }, 3, .int32, xfm.s));
-    const out = (try qwen4_qsa_gather.gatherQsa256Packed(xfm.s, q, &view, 1.0, blocks, ratio)) orelse return error.WarmPackedGatherDeclined;
-    defer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_array_eval(out));
+    if (view.has_quant_triple) {
+        const out = (try qwen4_qsa_gather.gatherQsa256Packed(xfm.s, q, &view, 1.0, blocks, ratio)) orelse return error.WarmPackedGatherDeclined;
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
+    // Also warm dense-rebuilt gatherQsa256 so first kv>4096 request never compiles on-demand.
+    try view.dense(xfm.s);
+    if (try qwen4_qsa_gather.gatherQsa256(xfm.s, q, view.k, view.v, 1.0, blocks, ratio)) |dense_out| {
+        defer _ = mlx.mlx_array_free(dense_out);
+        try mlx.check(mlx.mlx_array_eval(dense_out));
+    }
 }
 
 /// Past the split-K widths: gather the packed cache in place, or from its rebuild when the
@@ -1380,10 +1409,9 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         qsaPooledRowContiguous(entry.qsa_pooled) and mlx.streamIsGpu(self.s);
     const k32 = try qsaScoreOperand(self, entry, batch, nb, idx_hd, fused);
 
-    // A packed cache gathers at every width (split-K, packed, or from its rebuild), never the mask arm.
+    // Gather at every width where sparse/packed attn serves; otherwise let gather_floor decide.
     const quantized = ctx.cache.config.scheme == .affine;
-    const row_sparse = qsaAttnKernelEnabled() and
-        (qsaSparseAttnServes(quantized, seq_len) or (quantized and seq_len >= FUSED256_MIN_Q_LEN));
+    const row_sparse = qsaRowSparseBlocks(quantized, seq_len, kv, @min(nb, block_topk), ratio, @intCast(cfg.head_dim), mlx.mlx_array_dtype(qk));
     const nax_geometry = seq_len >= FUSED256_MIN_Q_LEN and ratio == 4 and block_topk == 512 and cfg.head_dim == 256 and
         cfg.num_attention_heads == 24 and cfg.num_key_value_heads == 2 and mlx.mlx_array_dtype(qk) == .bfloat16;
     const gather_floor = if (nax_geometry) qsaPrefillGatherMinKv() else qsaGatherMinKv();
@@ -1968,4 +1996,19 @@ test "the warm's packed tail is the narrowest past the aligned kernel, over the 
         try t.expect(tail[0] > geo[0]);
     }
     try t.expectEqual(@as(?[2]usize, null), packedGatherTail(0, 4));
+}
+
+test "qsaRowSparseBlocks defers BF16 prefill to gather_floor when packed gather declines" {
+    const t = std.testing;
+    // Cold/medium BF16 prefill where packed gather declines defers to gather_floor.
+    try t.expect(!qsaRowSparseBlocks(true, 4066, 4066, 512, 4, 256, .bfloat16));
+    try t.expect(!qsaRowSparseBlocks(true, 64, 8192, 512, 4, 256, .bfloat16));
+    // Short sparse-attn widths (S<=40) and long packed-gather widths still take row_sparse.
+    try t.expect(qsaRowSparseBlocks(true, 1, 4066, 512, 4, 256, .bfloat16));
+    try t.expect(qsaRowSparseBlocks(true, 16, 4066, 512, 4, 256, .bfloat16));
+    try t.expect(!qsaRowSparseBlocks(true, 64, 4066, 512, 4, 256, .bfloat16));
+    try t.expect(qsaRowSparseBlocks(true, 64, 32768, 512, 4, 256, .bfloat16));
+    // Unsupported fused256 geometry/dtype still forces row_sparse.
+    try t.expect(qsaRowSparseBlocks(true, 4066, 4066, 512, 4, 128, .bfloat16));
+    try t.expect(qsaRowSparseBlocks(true, 4066, 4066, 512, 4, 256, .float16));
 }

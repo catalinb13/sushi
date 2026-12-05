@@ -210,11 +210,6 @@ pub const Ctx = struct {
     /// chunk's settle so the chunk's arrays go.
     verify_rows: bool = false,
 
-    /// Marks the forward a speculative verify block (`on`) or not.
-    pub fn setVerifyRows(self: *Ctx, on: bool) void {
-        self.verify_rows = on;
-    }
-
     pub fn mrope(self: *const Ctx) ?mrope_mod.PositionContext {
         const pos = self.mrope_pos orelse return null;
         return .{ .pos = pos, .total = self.mrope_total, .delta = self.mrope_delta };

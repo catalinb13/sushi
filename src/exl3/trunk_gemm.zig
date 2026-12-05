@@ -37,8 +37,43 @@ pub const DENSE_SOURCE: [:0]const u8 =
     \\*(device half4 *)(y + bank_y + (n0 + 24u) * IDIM + k) = half4(w1[4], w1[5], w1[6], w1[7]);
 ;
 
+pub const DENSE_SIMD_SOURCE: [:0]const u8 =
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\constexpr uint OT = uint(ODIM) / 16u;
+    \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\threadgroup half tile_buf[4][16][16];
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\const uint tn = uint(threadgroup_position_in_grid.x) * 4u + sg;
+    \\const uint tk = uint(threadgroup_position_in_grid.y);
+    \\const size_t grp = size_t(threadgroup_position_in_grid.z);
+    \\const size_t bank_t = grp * (size_t(IDIM) / 16u) * (size_t)OT * PACKED_W;
+    \\const size_t bank_y = grp * (size_t)ODIM * (size_t)IDIM;
+    \\if (tn < OT) {
+    \\  const device uint *words = (const device uint *)trellis + bank_t + ((size_t)tk * (size_t)OT + tn) * PACKED_W;
+    \\  const auto merged = exl3_lane<N>(words, lane);
+    \\  const uint prow = (lane & 3u) * 2u;
+    \\  const uint pcol = lane >> 2u;
+    \\  for (uint p = 0u; p < 4u; p++) {
+    \\    const uint2 cw = uint2(exl3_lane_word(merged, sh[p * 2u]), exl3_lane_word(merged, sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\    const half2 h = exl3_pairh(cw);
+    \\    const uint cr = pcol + ((p >> 1u) * 8u);
+    \\    const uint rr = prow + ((p & 1u) * 8u);
+    \\    *(threadgroup half2 *)(&tile_buf[sg][cr][rr]) = h;
+    \\  }
+    \\}
+    \\simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (tn < OT) {
+    \\  const uint col = lane >> 1u;
+    \\  const uint r0 = (lane & 1u) * 8u;
+    \\  const size_t dst = bank_y + ((size_t)tn * 16u + col) * (size_t)IDIM + (size_t)tk * 16u + r0;
+    \\  *(device uint4 *)(y + dst) = *(const threadgroup uint4 *)(&tile_buf[sg][col][r0]);
+    \\}
+;
+
 var dense_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
-const DenseKey = struct { groups: c_int, in_dim: c_int, out_dim: c_int, n: c_int };
+const DenseKey = struct { groups: c_int, in_dim: c_int, out_dim: c_int, n: c_int, nax: bool };
 var dense_cfgs: kernel_src.CfgCache(DenseKey, 32) = .{};
 
 /// The bank's weight as f16 `[out, in]` (or `[G, out, in]` for G > 1) under the active decode parameters.
@@ -49,7 +84,8 @@ pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
     const in_dim = tsh[1] * 16;
     const out_dim = tsh[2] * 16;
     const rate = try kernels.packedRate(tsh[3]);
-    const key = DenseKey{ .groups = groups, .in_dim = in_dim, .out_dim = out_dim, .n = @intCast(rate.n) };
+    const nax = kernels.gemmNaxOn();
+    const key = DenseKey{ .groups = groups, .in_dim = in_dim, .out_dim = out_dim, .n = @intCast(rate.n), .nax = nax };
     const cfg = dense_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -59,14 +95,18 @@ pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ groups, out_dim, in_dim }, 3, .float16));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divFloor(@divExact(tsh[2], 2) + 3, 4) * 128, tsh[1], groups));
+        const gx: c_int = if (nax) @divFloor(@divExact(tsh[2], 2) + 3, 4) * 128 else @divFloor(tsh[2] + 3, 4) * 128;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, gx, tsh[1], groups));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NHW", @intCast(rate.n)));
         dense_cfgs.put(key, c);
         break :blk c;
     };
-    const k = try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, kernels.GEMM_NAX_INCLUDES ++ kernels.GEMM_NAX_FRAGS);
+    const k = if (nax)
+        try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, kernels.GEMM_NAX_INCLUDES ++ kernels.GEMM_NAX_FRAGS)
+    else
+        try kernel_src.codebookKernel(&dense_slots, "sushi_exl3_trunk_dense_simd", &.{"trellis"}, &.{"y"}, DENSE_SIMD_SOURCE);
     const ov = try kernels.applyOuts(s, k, &.{trellis}, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();
@@ -84,10 +124,10 @@ pub const DECODED_SCRATCH_BYTES: u64 = 2 * DECODED_MAX_WEIGHTS * 2;
 
 /// Whether a one-bank linear of `rows` x `in` -> `out` takes the decoded path; `billed` says its caller's transient
 /// bill holds `DECODED_SCRATCH_BYTES`.
-/// Whether a decoded weight can serve on this machine at all: the route is on and the GPU runs MLX's NAX GEMM.
+/// Whether a decoded weight can serve on this machine (NAX uses MLX NAX GEMM; SIMD uses MLX steel FP16 GEMM).
 pub fn decodedCanServe() bool {
     if (@import("builtin").is_test) if (can_serve_for_test) |v| return v;
-    return enabled and kernels.gemmNaxOn();
+    return enabled;
 }
 /// Test seam: whether this machine's GPU serves the decoded weight, in place of asking it.
 pub var can_serve_for_test: ?bool = null;
@@ -100,7 +140,7 @@ pub fn decodedServes(billed: bool, rows: c_int, in: c_int, out: c_int) bool {
 pub fn decodedServesWith(billed: bool, rows: c_int, in: c_int, out: c_int, groups: usize, min_rows: c_int, max_weights: usize) bool {
     return decodedCanServe() and billed and rows >= min_rows and
         groups * @as(usize, @intCast(in)) * @as(usize, @intCast(out)) <= max_weights and
-        denseOrderMatches(rows, in, out);
+        (!kernels.gemmNaxOn() or denseOrderMatches(rows, in, out));
 }
 
 /// Whether MLX's matmul of `rows` x `in` by `in` x `out` takes its regular NAX GEMM: k ascending in 16-wide MMAs into
@@ -383,9 +423,76 @@ test "trunk gemm: real pack trunk banks, every shape the gate allows writes the 
     try t.expect(allowed > 0 and refused > 0);
 }
 
+test "trunk gemm: SIMD dense decode matches host tile decode bit-for-bit and innerDense matches sorted GEMM within fp16 parity" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const linear = @import("linear.zig");
+    const fmt = @import("expert_exl3.zig");
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    var prng = std.Random.DefaultPrng.init(0x7ea);
+    const rnd = prng.random();
+    const in: usize = 256;
+    const out: usize = 384;
+    const n: u32 = 96;
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    const words = try t.allocator.alloc(u16, (in / 16) * (out / 16) * n);
+    defer t.allocator.free(words);
+    for (words) |*v| v.* = rnd.int(u16);
+    const tr = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+    const dense = try decodeDense(s, tr);
+    defer _ = mlx.mlx_array_free(dense);
+    try mlx.check(mlx.mlx_array_eval(dense));
+    const dp: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(dense) orelse return error.Unreadable);
+    var tile: [fmt.TILE_VALUES]u16 = undefined;
+    for (0..in / 16) |tk| for (0..out / 16) |tn| {
+        fmt.decodeTile(words[(tk * (out / 16) + tn) * n ..][0..n], .{ .n = n }, kernels.SPEC1_W15, &tile);
+        for (0..16) |r| for (0..16) |col| {
+            try t.expectEqual(tile[r * 16 + col], dp[(tn * 16 + col) * in + tk * 16 + r]);
+        };
+    };
+    const rows: c_int = DECODED_MIN_ROWS;
+    const xs = try t.allocator.alloc(u16, @as(usize, @intCast(rows)) * in);
+    defer t.allocator.free(xs);
+    for (xs) |*v| v.* = fmt.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+    const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, @intCast(in) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(x);
+    const ids = try t.allocator.alloc(u32, @intCast(rows));
+    defer t.allocator.free(ids);
+    @memset(ids, 0);
+    const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(slots);
+    const tab = try linear.windowTable(1, @intCast(rows), kernels.gemmWindowRows());
+    defer _ = mlx.mlx_array_free(tab.starts);
+    defer _ = mlx.mlx_array_free(tab.nlives);
+    const want = try kernels.innerGemmSortedTable(s, x, tr, slots, kernels.gemmWindowRows(), true, tab);
+    defer _ = mlx.mlx_array_free(want);
+    const got = try innerDense(s, x, tr);
+    defer _ = mlx.mlx_array_free(got);
+    var wf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf);
+    var gf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gf);
+    try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
+    try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(wf));
+    try mlx.check(mlx.mlx_array_eval(gf));
+    const len: usize = mlx.mlx_array_size(wf);
+    const wp = mlx.mlx_array_data_float32(wf).?[0..len];
+    const gp = mlx.mlx_array_data_float32(gf).?[0..len];
+    var ss: f64 = 0;
+    var ref: f64 = 0;
+    for (wp, gp) |w, g| {
+        const d = @as(f64, g) - w;
+        ss += d * d;
+        ref += @as(f64, w) * w;
+    }
+    try t.expect(@sqrt(ss / @max(ref, 1e-30)) < 1e-3);
+}
+
 test "trunk gemm: only a billed call takes the decoded path, and only from the minimum rows and within the width cap" {
     try mlx.requireGpu();
-    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const was = enabled;
     defer enabled = was;
     enabled = true;

@@ -176,17 +176,16 @@ pub const ATTN_PD_KERNEL_SOURCE =
     \\// vec2 load is 4B-aligned for any row whose stride is even (structural:
     \\// a q row strides BDK). Rows past the ragged tail read zero — their
     \\// outputs are discarded by the store guard.
-    \\float2 Qfrag[NWK];
+    \\vec<T, 2> Qfrag[NWK];
     \\{
     \\  const int qr = tm + sm;
     \\  if (qr < q_rows) {
     \\    const device T* Qrow = Qp + (long)qr * q_strides[2];
     \\    for (int dd = 0; dd < NWK; ++dd) {
-    \\      const vec<T, 2> p = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\      Qfrag[dd] = float2(float(p.x), float(p.y));
+    \\      Qfrag[dd] = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
     \\    }
     \\  } else {
-    \\    for (int dd = 0; dd < NWK; ++dd) Qfrag[dd] = float2(0.0f);
+    \\    for (int dd = 0; dd < NWK; ++dd) Qfrag[dd] = vec<T, 2>(T(0.0f));
     \\  }
     \\}
     \\
@@ -274,7 +273,7 @@ pub const ATTN_PD_KERNEL_SOURCE =
     \\  float2 Sfrag[BK / 8];
     \\  for (int i = 0; i < BK / 8; ++i) Sfrag[i] = float2(0.0f);
     \\  for (int dd = 0; dd < NWK; ++dd) {
-    \\    const float2 qf = Qfrag[dd];
+    \\    const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
     \\    const int kbase = Ks_off + dd * 8 * LDK;
     \\    const float2 kf0 = float2(float(Ks[kbase]), float(Ks[kbase + 1]));
     \\    const float2 kf1 = float2(float(Ks[kbase + 8]), float(Ks[kbase + 9]));
@@ -922,15 +921,14 @@ pub const QSA_ATTN_Q_SOURCE =
     \\const bool row_ok = row < gqa;
     \\const bool mma_sg = int(warp) < NSG;
     \\
-    \\float2 Qfrag[KC];
+    \\vec<T, 2> Qfrag[KC];
     \\if (row_ok) {
     \\  const device T* Qrow = q + bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2];
     \\  for (int dd = 0; dd < KC; ++dd) {
-    \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
+    \\    Qfrag[dd] = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
     \\  }
     \\} else {
-    \\  for (int dd = 0; dd < KC; ++dd) Qfrag[dd] = float2(0.0f);
+    \\  for (int dd = 0; dd < KC; ++dd) Qfrag[dd] = vec<T, 2>(T(0.0f));
     \\}
     \\float2 Ofrag[VC];
     \\for (int i = 0; i < VC; ++i) Ofrag[i] = float2(0.0f);
@@ -974,7 +972,7 @@ pub const QSA_ATTN_Q_SOURCE =
     \\  for (int i = 0; i < KT; ++i) Sfrag[i] = float2(0.0f);
     \\  if (mma_sg) {
     \\  for (int dd = 0; dd < KC; ++dd) {
-    \\    const float2 qf = Qfrag[dd];
+    \\    const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
     \\    const int kbase = Ks_off + dd * 8 * LDK;
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
